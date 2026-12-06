@@ -3,9 +3,9 @@
 .SYNOPSIS
     ColabForge - Native Standalone Application Launcher (No Browser Tabs/Address Bar).
 .DESCRIPTION
-    Starts the local FastAPI backend and Next.js frontend silently in the background
-    (reusing healthy instances if already running) and opens ColabForge in a dedicated
-    app-mode window without browser chrome, tabs, or address bar.
+    Auto-bootstraps Python 3.12, Node.js 22, .env, .venv, and node_modules if missing,
+    starts the FastAPI backend and Next.js frontend silently (reusing healthy instances),
+    and opens ColabForge in a dedicated frameless app window.
 #>
 
 Set-StrictMode -Version Latest
@@ -16,64 +16,16 @@ $BackendDir = Join-Path $RootDir "backend"
 $WebDir = Join-Path $RootDir "apps\web"
 $LogDir = Join-Path $RootDir ".logs"
 $RootEnv = Join-Path $RootDir ".env"
-$RootEnvExample = Join-Path $RootDir ".env.example"
 $BackendEnv = Join-Path $BackendDir ".env"
-$BackendEnvExample = Join-Path $BackendDir ".env.example"
+$BootstrapScript = Join-Path $RootDir "scripts\bootstrap-runtime.ps1"
 
 if (-not (Test-Path $LogDir)) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 }
-
-function New-UrlSafeRandomSecret([int]$ByteLength = 36) {
-    $bytes = New-Object byte[] $ByteLength
-    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-    try {
-        $rng.GetBytes($bytes)
-    } finally {
-        $rng.Dispose()
-    }
-    return [Convert]::ToBase64String($bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=')
+if (-not (Test-Path $BootstrapScript)) {
+    throw "Missing runtime bootstrap script: $BootstrapScript"
 }
-
-function Initialize-EnvSecrets(
-    [string]$TargetEnvPath,
-    [string]$TemplatePath,
-    [string]$SessionSecret,
-    [string]$WatchdogSecret
-) {
-    $content = Get-Content -Path $TemplatePath -Raw -Encoding UTF8
-    $content = [regex]::Replace(
-        $content,
-        '(?m)^SESSION_SECRET_KEY=replace-with-.*$',
-        "SESSION_SECRET_KEY=$SessionSecret"
-    )
-    $content = [regex]::Replace(
-        $content,
-        '(?m)^WATCHDOG_SHARED_SECRET=replace-with-.*$',
-        "WATCHDOG_SHARED_SECRET=$WatchdogSecret"
-    )
-    [System.IO.File]::WriteAllText($TargetEnvPath, $content, [System.Text.UTF8Encoding]::new($false))
-}
-
-function Import-DotEnv([string]$FilePath) {
-    if (-not (Test-Path $FilePath)) { return }
-    foreach ($line in Get-Content -Path $FilePath -Encoding UTF8) {
-        $trimmed = $line.Trim()
-        if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
-        $idx = $trimmed.IndexOf("=")
-        if ($idx -lt 1) { continue }
-        $key = $trimmed.Substring(0, $idx).Trim()
-        $val = $trimmed.Substring($idx + 1).Trim()
-        if (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'"))) {
-            if ($val.Length -ge 2) {
-                $val = $val.Substring(1, $val.Length - 2)
-            }
-        }
-        if ($key -and -not [Environment]::GetEnvironmentVariable($key, "Process")) {
-            [Environment]::SetEnvironmentVariable($key, $val, "Process")
-        }
-    }
-}
+. $BootstrapScript
 
 function Test-PortInUse([int]$Port) {
     $listener = $null
@@ -123,39 +75,17 @@ function Find-AppBrowserExecutable {
     return $null
 }
 
-# 1. Auto-detect Node.js & Python
-$NpmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
-if (-not $NpmCmd) {
-    foreach ($dir in @((Join-Path $env:LOCALAPPDATA "Programs\nodejs"), "C:\Program Files\nodejs")) {
-        if ($dir -and (Test-Path (Join-Path $dir "npm.cmd"))) {
-            $env:PATH = "$dir;$env:PATH"
-            break
-        }
-    }
-    $NpmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
-}
-
 $StartedBackendProc = $null
 $StartedFrontendProc = $null
 
 try {
-    # 2. Initialize .env safely if missing (never overwrite existing backend/.env)
-    $GeneratedSessionSecret = New-UrlSafeRandomSecret -ByteLength 36
-    $GeneratedWatchdogSecret = New-UrlSafeRandomSecret -ByteLength 36
-    if (-not (Test-Path $BackendEnv)) {
-        if (Test-Path $RootEnv) {
-            Copy-Item -Path $RootEnv -Destination $BackendEnv
-        } elseif (Test-Path $BackendEnvExample) {
-            Initialize-EnvSecrets -TargetEnvPath $BackendEnv -TemplatePath $BackendEnvExample `
-                -SessionSecret $GeneratedSessionSecret -WatchdogSecret $GeneratedWatchdogSecret
-        } elseif (Test-Path $RootEnvExample) {
-            Initialize-EnvSecrets -TargetEnvPath $BackendEnv -TemplatePath $RootEnvExample `
-                -SessionSecret $GeneratedSessionSecret -WatchdogSecret $GeneratedWatchdogSecret
-        }
-    }
-
+    # 1. Ensure .env is created/migrated (live Auth Proxy URL by default)
+    Ensure-BackendEnv -RootDir $RootDir
     Import-DotEnv $BackendEnv
     Import-DotEnv $RootEnv
+    if (-not $env:AUTH_PROXY_URL -or $env:AUTH_PROXY_URL -eq "https://auth.colab-agent.workers.dev") {
+        $env:AUTH_PROXY_URL = "https://auth-proxy-steel.vercel.app"
+    }
 
     $BackendPort = 8000
     $WebPort = $null
@@ -167,17 +97,17 @@ try {
         }
     }
 
-    # 3. Start backend silently if not already healthy
-    if (-not (Test-BackendHealthy -Port $BackendPort)) {
-        $VenvDir = Join-Path $BackendDir ".venv"
-        $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
-        if (-not (Test-Path $VenvPython)) {
-            $SysPython = Get-Command python -ErrorAction SilentlyContinue
-            if (-not $SysPython) { throw "Python 3.12+ is required to start ColabForge backend." }
-            & $SysPython.Source -m venv $VenvDir
-            & $VenvPython -m pip install --quiet -r (Join-Path $BackendDir "requirements.txt")
-        }
+    $BackendHealthy = Test-BackendHealthy -Port $BackendPort
+    $FrontendHealthy = ($null -ne $WebPort)
 
+    # 2. Bootstrap Python/Node/.venv/node_modules automatically if either service needs launching
+    $Deps = $null
+    if (-not $BackendHealthy -or -not $FrontendHealthy) {
+        $Deps = Ensure-ProjectDependencies -RootDir $RootDir
+    }
+
+    # 3. Start backend silently if not already healthy
+    if (-not $BackendHealthy) {
         if ($null -eq $WebPort) {
             foreach ($p in 3000..3010) {
                 if (-not (Test-PortInUse -Port $p)) {
@@ -196,7 +126,7 @@ try {
             $env:ALLOWED_ORIGINS = "$($env:ALLOWED_ORIGINS),http://localhost:$WebPort,http://127.0.0.1:$WebPort"
         }
 
-        $StartedBackendProc = Start-Process -FilePath $VenvPython `
+        $StartedBackendProc = Start-Process -FilePath $Deps.VenvPython `
             -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort") `
             -WorkingDirectory $BackendDir `
             -WindowStyle Hidden `
@@ -221,7 +151,7 @@ try {
     }
 
     # 4. Start Next.js frontend silently if not already serving ColabForge
-    if ($null -eq $WebPort -or -not (Test-FrontendHealthy -Port $WebPort)) {
+    if (-not $FrontendHealthy) {
         if ($null -eq $WebPort) {
             foreach ($p in 3000..3010) {
                 if (-not (Test-PortInUse -Port $p)) {
@@ -230,12 +160,6 @@ try {
                 }
             }
             if ($null -eq $WebPort) { throw "No free port found between 3000 and 3010." }
-        }
-
-        if (-not $NpmCmd) { throw "Node.js 22+ (npm.cmd) is required to start ColabForge frontend." }
-        if (-not (Test-Path (Join-Path $WebDir "node_modules"))) {
-            Push-Location $WebDir
-            try { & $NpmCmd.Source install --no-audit --no-fund } finally { Pop-Location }
         }
 
         $env:NEXT_PUBLIC_API_URL = "http://localhost:$BackendPort"
@@ -250,7 +174,7 @@ try {
             -PassThru
 
         $webReady = $false
-        for ($i = 0; $i -lt 60; $i++) {
+        for ($i = 0; $i -lt 90; $i++) {
             if ($StartedFrontendProc.HasExited) {
                 throw "ColabForge UI failed to start. See .logs/frontend.err.log."
             }

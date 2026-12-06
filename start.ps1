@@ -170,7 +170,7 @@ if ($Docker) {
 Import-DotEnv $BackendEnv
 Import-DotEnv $RootEnv
 
-if (-not $env:AUTH_PROXY_URL) { $env:AUTH_PROXY_URL = "https://auth.colab-agent.workers.dev" }
+if (-not $env:AUTH_PROXY_URL) { $env:AUTH_PROXY_URL = "https://auth-proxy-steel.vercel.app" }
 $env:NEXT_PUBLIC_API_URL = "http://localhost:$BackendPort"
 $env:NEXT_PUBLIC_WS_URL = "ws://localhost:$BackendPort/ws/agent"
 $env:LOCAL_AUTH_CALLBACK_URL = "http://localhost:$BackendPort/auth/callback"

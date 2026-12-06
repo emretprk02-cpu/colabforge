@@ -12,7 +12,7 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - AUTH_PROXY_URL=${AUTH_PROXY_URL:-https://auth.colab-agent.workers.dev}
+      - AUTH_PROXY_URL=${AUTH_PROXY_URL:-https://auth-proxy-steel.vercel.app}
       - LOCAL_AUTH_CALLBACK_URL=${LOCAL_AUTH_CALLBACK_URL:-http://localhost:8000/auth/callback}
       - FRONTEND_ORIGIN=${FRONTEND_ORIGIN:-http://localhost:3000}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,tauri://localhost,http://tauri.localhost}

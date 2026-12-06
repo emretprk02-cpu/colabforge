@@ -9,7 +9,7 @@ const HEALTH_TIMEOUT_SECS: u64 = 3;
 
 /// Public Centralized Auth Proxy URL (Zero Client Secrets: no OAuth secrets exist in this binary).
 /// Can be customized at compile time via `AUTH_PROXY_URL` environment variable.
-const DEFAULT_AUTH_PROXY_URL: &str = "https://auth.colab-agent.workers.dev";
+const DEFAULT_AUTH_PROXY_URL: &str = "https://auth-proxy-steel.vercel.app";
 const DEEP_LINK_CALLBACK_URI: &str = "colabagent://auth/callback";
 
 #[derive(Debug, Serialize)]

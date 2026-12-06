@@ -40,7 +40,7 @@ class Settings(BaseSettings):
 
     # Central Auth Proxy (Zero Client Secret — PKCE flow)
     auth_proxy_url: str = Field(
-        default="https://auth.colab-agent.workers.dev",
+        default="https://auth-proxy-steel.vercel.app",
         validation_alias="AUTH_PROXY_URL",
     )
     local_auth_callback_url: str = Field(

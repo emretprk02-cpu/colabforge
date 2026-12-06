@@ -55,7 +55,11 @@ colabforge/
 
 ### Quick Start
 
-#### 1. Deploy the Zero-Secret Auth Proxy (2 Minutes)
+#### 1. Auth Proxy (Ready Out of the Box — Self-Hosting Optional)
+
+Out of the box, ColabForge connects to the live public stateless Auth Proxy (`https://auth-proxy-steel.vercel.app`) — no extra OAuth setup is required to try it.
+
+If you prefer hosting your own Auth Proxy:
 
 1. Deploy `apps/auth-proxy/` to **Vercel** (set **Root Directory** to `apps/auth-proxy`) or Cloudflare Workers.
 2. Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` **only** in Vercel Production Environment Variables (never place them in `.env` locally or in Git).
@@ -65,16 +69,14 @@ colabforge/
    * Add Authorized Redirect URI: `https://<your-auth-proxy>.vercel.app/auth/google/callback`.
    * Under **Audience**, click **Publish App** (or add test users while in Testing mode).
 
-#### 2. Configure Local Environment
+#### 2. Configure Local Environment (Optional)
 
-1. Copy `backend/.env.example` to `backend/.env`.
-2. Set `AUTH_PROXY_URL=https://<your-auth-proxy>.vercel.app`.
-   *(First-time launch automatically generates random `SESSION_SECRET_KEY` and `WATCHDOG_SHARED_SECRET` values; `GOOGLE_CLIENT_SECRET` is never required locally.)*
+First launch automatically creates `backend/.env` configured for the default public Auth Proxy and freshly generated local cryptographic secrets (`SESSION_SECRET_KEY` and `WATCHDOG_SHARED_SECRET`). To use a self-hosted Auth Proxy, copy `backend/.env.example` to `backend/.env` and set `AUTH_PROXY_URL`.
 
 #### 3. Launch ColabForge
 
-* **Windows Standalone Desktop App (Recommended):**
-  1. Double-click `Install-ColabForge.bat` once to create the **ColabForge** Desktop & Start Menu icon.
+* **Windows Standalone Desktop App (Recommended — Zero Manual Prerequisites):**
+  1. Double-click `Install-ColabForge.bat` once. It automatically installs **Python 3.12** and **Node.js 22** if missing (no admin rights required), sets up all dependencies, and creates the **ColabForge** Desktop & Start Menu icon.
   2. Double-click the **ColabForge** logo to launch directly in its own standalone window without browser tabs or terminal windows.
 * **Windows CLI:** `.\start.ps1` (use `.\start.ps1 -WebPort 3001` if port `3000` is busy)
 * **Linux / macOS CLI:** `./start.sh`
@@ -109,7 +111,11 @@ colabforge/
 
 ### Hızlı Kurulum
 
-#### 1. Sıfır İstemci Sırrı Auth Proxy Dağıtımı (2 Dakika)
+#### 1. Auth Proxy (Kurulumsuz Hazır — Kendi Sunucun İsteğe Bağlı)
+
+ColabForge varsayılan olarak herkese açık canlı Auth Proxy (`https://auth-proxy-steel.vercel.app`) ile kutudan çıktığı anda giriş yapmaya hazırdır.
+
+İstersen kendi Auth Proxy kopyanı da kurabilirsin:
 
 1. `apps/auth-proxy/` klasörünü **Vercel** (Root Directory: `apps/auth-proxy`) veya Cloudflare Workers üzerine dağıtın.
 2. Yalnızca Vercel ortam değişkenlerine (`Environment Variables`) `GOOGLE_CLIENT_ID` ve `GOOGLE_CLIENT_SECRET` ekleyin (kodda veya `.env` dosyasında asla yer almaz).
@@ -119,16 +125,14 @@ colabforge/
    * **Authorized redirect URI** olarak `https://<senin-proxyn>.vercel.app/auth/google/callback` adresini ekleyin.
    * Geniş kullanım için **Audience** bölümünden **Publish App** ile üretime alın.
 
-#### 2. Yerel Ortam Ayarı
+#### 2. Yerel Ortam Ayarı (İsteğe Bağlı)
 
-1. `backend/.env.example` dosyasını `backend/.env` olarak kopyalayın.
-2. İçine `AUTH_PROXY_URL=https://<senin-proxyn>.vercel.app` yazın.
-   *(İlk çalıştırmada rastgele `SESSION_SECRET_KEY` ve `WATCHDOG_SHARED_SECRET` otomatik üretilir.)*
+İlk çalıştırmada `backend/.env` dosyası canlı Auth Proxy adresiyle ve rastgele kriptografik yerel sırlarla (`SESSION_SECRET_KEY` ve `WATCHDOG_SHARED_SECRET`) otomatik oluşturulur. Kendi proxy adresini kullanmak istersen `backend/.env` içindeki `AUTH_PROXY_URL` değerini değiştirmen yeterlidir.
 
 #### 3. Çalıştırma
 
-* **Windows Masaüstü Uygulaması (Önerilen):**
-  1. Kök dizindeki `Install-ColabForge.bat` dosyasına bir kez çift tıklayın.
+* **Windows Masaüstü Uygulaması (Önerilen — Sıfır Ön Kurulum):**
+  1. Kök dizindeki `Install-ColabForge.bat` dosyasına bir kez çift tıklayın. Bilgisayarda eksikse **Python 3.12** ve **Node.js 22** yönetici izni gerekmeden otomatik indirilir, tüm bağımlılıklar hazırlanır ve masaüstünde **ColabForge** logosu oluşturulur.
   2. Masaüstünde oluşan **ColabForge** logosuna tıklayıp uygulamayı tarayıcı sekmesiz kendi penceresinde başlatın.
 * **Windows Komut Satırı:** `.\start.ps1` (port `3000` doluysa `.\start.ps1 -WebPort 3001`)
 * **Linux / macOS:** `./start.sh`

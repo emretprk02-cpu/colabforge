@@ -167,7 +167,7 @@ set -a
 [[ -f "${BACKEND_ENV}" ]] && source "${BACKEND_ENV}"
 set +a
 
-export AUTH_PROXY_URL="${AUTH_PROXY_URL:-https://auth.colab-agent.workers.dev}"
+export AUTH_PROXY_URL="${AUTH_PROXY_URL:-https://auth-proxy-steel.vercel.app}"
 export NEXT_PUBLIC_API_URL="http://localhost:${BACKEND_PORT}"
 export NEXT_PUBLIC_WS_URL="ws://localhost:${BACKEND_PORT}/ws/agent"
 export LOCAL_AUTH_CALLBACK_URL="http://localhost:${BACKEND_PORT}/auth/callback"

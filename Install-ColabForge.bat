@@ -1,15 +1,16 @@
 @echo off
-title ColabForge - Masaustu Uygulama Kurulumu
+title ColabForge - Kurulum ve Masaustu Kisayolu
 echo.
-echo [ColabForge] Masaustu ve Baslat Menusu kisayollari olusturuluyor...
+echo [ColabForge] Ortam hazirlaniyor (Python 3.12 / Node.js 22 / bagimliliklar eksikse otomatik kurulur)...
+echo [ColabForge] Ilk kurulum internet hizina bagli olarak 1-3 dakika surebilir.
 echo.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-desktop-app.ps1"
 if %ERRORLEVEL% NEQ 0 (
     echo.
-    echo [HATA] Kurulum sirasinda bir sorun olustu.
+    echo [HATA] Kurulum sirasinda bir sorun olustu. Yukaridaki hata mesajini kontrol edin.
     pause
     exit /b %ERRORLEVEL%
 )
 echo.
-echo [TAMAM] Masaustundeki "ColabForge" logosuna cift tiklayarak uygulamayi tarayici sekmesi olmadan acabilirsiniz.
+echo [TAMAM] Kurulum tamamlandi! Masaustundeki "ColabForge" logosuna cift tiklayarak uygulamayi acabilirsiniz.
 timeout /t 4 >nul
