@@ -1,0 +1,27 @@
+# ==============================================================================
+# Colab Agent IDE (v2.0) — Centralized Auth Proxy (Cloudflare Workers)
+# ZERO SECRETS IN REPOSITORY:
+#   Never place GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET in this file!
+#   Configure them exclusively via Wrangler Secrets:
+#     wrangler secret put GOOGLE_CLIENT_ID
+#     wrangler secret put GOOGLE_CLIENT_SECRET
+# ==============================================================================
+
+name = "colab-agent-auth-proxy"
+main = "src/index.ts"
+compatibility_date = "2025-02-01"
+workers_dev = true
+
+# Non-secret public configuration only
+[vars]
+PUBLIC_CALLBACK_URL = "https://auth.colab-agent.workers.dev/auth/google/callback"
+# Optional comma-separated additional exact callback URIs (wildcards '*' are strictly forbidden)
+# ALLOWED_REDIRECT_URIS = "http://localhost:8000/auth/callback,http://127.0.0.1:8000/auth/callback,colabagent://auth/callback"
+
+# Create KV namespace with:
+#   wrangler kv namespace create AUTH_STORE
+#   wrangler kv namespace create AUTH_STORE --preview
+[[kv_namespaces]]
+binding = "AUTH_STORE"
+id = "REPLACE_WITH_CLOUDFLARE_KV_NAMESPACE_ID"
+preview_id = "REPLACE_WITH_CLOUDFLARE_KV_PREVIEW_ID"

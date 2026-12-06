@@ -1,0 +1,53 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --ide-bg: #0b0d10;
+  --ide-surface: #11151c;
+  --ide-elevated: #161b24;
+  --ide-border: #27272a;
+}
+
+* {
+  border-color: var(--ide-border);
+}
+
+html,
+body {
+  background-color: var(--ide-bg);
+  color: #f4f4f5;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* High-contrast sleek IDE scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+}
+
+/* Resize handle subtle active line */
+[data-panel-resize-handle-id] {
+  transition: background-color 150ms ease;
+}
+
+[data-panel-resize-handle-id][data-resize-handle-active],
+[data-panel-resize-handle-id]:hover {
+  background-color: #38bdf8;
+}

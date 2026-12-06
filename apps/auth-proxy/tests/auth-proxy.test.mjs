@@ -1,0 +1,766 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { computeS256CodeChallenge, generateRandomToken } from "../dist/src/crypto.js";
+import {
+  GOOGLE_AUTH_URL,
+  GOOGLE_TOKEN_URL,
+  REQUIRED_GOOGLE_SCOPES,
+  handleRequest,
+} from "../dist/src/index.js";
+import { detectStoreBackendKind, resetWarmReplayCache } from "../dist/src/store.js";
+import { buildVercelEnv, forwardToAuthProxy } from "../dist/src/vercel-adapter.js";
+import { GET as vercelHealthGet } from "../dist/api/health.js";
+
+class InMemoryKVStore {
+  constructor() {
+    this.map = new Map();
+    this.lastTtls = new Map();
+  }
+
+  async get(key) {
+    return this.map.has(key) ? this.map.get(key) : null;
+  }
+
+  async put(key, value, options) {
+    this.map.set(key, value);
+    if (options && typeof options.expirationTtl === "number") {
+      this.lastTtls.set(key, options.expirationTtl);
+    }
+  }
+
+  async delete(key) {
+    this.map.delete(key);
+  }
+}
+
+function makeEnv(overrides = {}) {
+  return {
+    AUTH_STORE: new InMemoryKVStore(),
+    GOOGLE_CLIENT_ID: "test-google-client-id.apps.googleusercontent.com",
+    GOOGLE_CLIENT_SECRET: "test-google-client-secret-only-on-proxy",
+    PUBLIC_CALLBACK_URL: "https://auth.colab-agent.workers.dev/auth/google/callback",
+    ...overrides,
+  };
+}
+
+describe("Centralized Auth Proxy (/apps/auth-proxy — Cloudflare Workers KV)", () => {
+  it("GET /health returns ok status", async () => {
+    const env = makeEnv();
+    const resp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/health"),
+      env
+    );
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("cache-control"), "no-store");
+    const body = await resp.json();
+    assert.deepEqual(body, { ok: true, service: "colab-agent-auth-proxy" });
+  });
+
+  it("blocks Open Redirect attacks and wildcards in redirect_uri / ALLOWED_REDIRECT_URIS", async () => {
+    const env = makeEnv();
+    const verifier = generateRandomToken(48);
+    const challenge = await computeS256CodeChallenge(verifier);
+
+    const maliciousRedirects = [
+      "https://evil.example.com/auth/callback",
+      "http://evil.example.com/auth/callback",
+      "http://localhost:8000/auth/callback?next=https://evil.example",
+      "http://localhost:8000/auth/callback#fragment",
+      "http://localhost:8000@evil.example/auth/callback",
+      "http://localhost:9999/auth/callback",
+      "javascript:alert(1)",
+      "colabagent://evil/callback",
+    ];
+
+    for (const badRedirect of maliciousRedirects) {
+      const loginUrl = new URL("https://auth.colab-agent.workers.dev/auth/login");
+      loginUrl.searchParams.set("redirect_uri", badRedirect);
+      loginUrl.searchParams.set("code_challenge", challenge);
+      loginUrl.searchParams.set("code_challenge_method", "S256");
+
+      const resp = await handleRequest(new Request(loginUrl.toString()), env);
+      assert.equal(
+        resp.status,
+        400,
+        `Expected 400 for disallowed redirect_uri: ${badRedirect}`
+      );
+    }
+
+    // Wildcard in ALLOWED_REDIRECT_URIS MUST also be rejected
+    const wildcardEnv = makeEnv({ ALLOWED_REDIRECT_URIS: "https://*.example.com/cb" });
+    const reqUrl = new URL("https://auth.colab-agent.workers.dev/auth/login");
+    reqUrl.searchParams.set("redirect_uri", "http://localhost:8000/auth/callback");
+    reqUrl.searchParams.set("code_challenge", challenge);
+    const wildcardResp = await handleRequest(new Request(reqUrl.toString()), wildcardEnv);
+    assert.equal(wildcardResp.status, 400);
+  });
+
+  it("accepts all 3 default local/desktop redirect URIs and requires valid S256 PKCE", async () => {
+    const env = makeEnv();
+    const verifier = generateRandomToken(48);
+    const challenge = await computeS256CodeChallenge(verifier);
+
+    const missingPkce = await handleRequest(
+      new Request(
+        "https://auth.colab-agent.workers.dev/auth/login?redirect_uri=http%3A%2F%2Flocalhost%3A8000%2Fauth%2Fcallback"
+      ),
+      env
+    );
+    assert.equal(missingPkce.status, 400);
+
+    const plainPkce = await handleRequest(
+      new Request(
+        `https://auth.colab-agent.workers.dev/auth/login?redirect_uri=http%3A%2F%2Flocalhost%3A8000%2Fauth%2Fcallback&code_challenge=${challenge}&code_challenge_method=plain`
+      ),
+      env
+    );
+    assert.equal(plainPkce.status, 400);
+
+    for (const allowedUri of [
+      "http://localhost:8000/auth/callback",
+      "http://127.0.0.1:8000/auth/callback",
+      "colabagent://auth/callback",
+    ]) {
+      const loginUrl = new URL("https://auth.colab-agent.workers.dev/auth/login");
+      loginUrl.searchParams.set("redirect_uri", allowedUri);
+      loginUrl.searchParams.set("code_challenge", challenge);
+      loginUrl.searchParams.set("code_challenge_method", "S256");
+
+      const resp = await handleRequest(new Request(loginUrl.toString()), env);
+      assert.equal(resp.status, 302, `Expected 302 for ${allowedUri}`);
+      const location = new URL(resp.headers.get("location"));
+      assert.equal(`${location.origin}${location.pathname}`, GOOGLE_AUTH_URL);
+      assert.equal(location.searchParams.get("client_id"), env.GOOGLE_CLIENT_ID);
+      assert.equal(location.searchParams.get("access_type"), "offline");
+      assert.equal(location.searchParams.get("prompt"), "consent");
+      const scopes = (location.searchParams.get("scope") || "").split(" ");
+      assert.ok(
+        scopes.includes("https://www.googleapis.com/auth/colaboratory"),
+        "Missing required Google Colab MCP scope: https://www.googleapis.com/auth/colaboratory"
+      );
+      for (const reqScope of REQUIRED_GOOGLE_SCOPES) {
+        assert.ok(scopes.includes(reqScope), `Missing required scope: ${reqScope}`);
+      }
+    }
+  });
+
+  it("completes full PKCE flow without leaking Google tokens in callback URL and enforces single-use exchange_code", async () => {
+    const env = makeEnv();
+    const verifier = generateRandomToken(48);
+    const challenge = await computeS256CodeChallenge(verifier);
+    const clientState = "local-csrf-state-123";
+    const localCallback = "http://localhost:8000/auth/callback";
+
+    const loginUrl = new URL("https://auth.colab-agent.workers.dev/auth/login");
+    loginUrl.searchParams.set("redirect_uri", localCallback);
+    loginUrl.searchParams.set("code_challenge", challenge);
+    loginUrl.searchParams.set("code_challenge_method", "S256");
+    loginUrl.searchParams.set("state", clientState);
+
+    const nowMs = 1_700_000_000_000;
+    const loginResp = await handleRequest(new Request(loginUrl.toString()), env, {
+      now: () => nowMs,
+    });
+    assert.equal(loginResp.status, 302);
+    const googleRedirect = new URL(loginResp.headers.get("location"));
+    const proxyState = googleRedirect.searchParams.get("state");
+    assert.ok(proxyState && proxyState.length >= 32);
+
+    const stubFetch = async (url, init) => {
+      assert.equal(String(url), GOOGLE_TOKEN_URL);
+      assert.equal(init.method, "POST");
+      const form = new URLSearchParams(String(init.body));
+      assert.equal(form.get("client_id"), env.GOOGLE_CLIENT_ID);
+      assert.equal(form.get("client_secret"), env.GOOGLE_CLIENT_SECRET);
+      assert.equal(form.get("code"), "google-auth-code-xyz");
+      assert.equal(form.get("grant_type"), "authorization_code");
+      return new Response(
+        JSON.stringify({
+          access_token: "ya29.real-proxy-access-token",
+          refresh_token: "1//real-proxy-refresh-token",
+          expires_in: 3600,
+          token_type: "Bearer",
+          scope: REQUIRED_GOOGLE_SCOPES.join(" "),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const callbackResp = await handleRequest(
+      new Request(
+        `https://auth.colab-agent.workers.dev/auth/google/callback?code=google-auth-code-xyz&state=${encodeURIComponent(proxyState)}`
+      ),
+      env,
+      { fetchFn: stubFetch, now: () => nowMs }
+    );
+    assert.equal(callbackResp.status, 302);
+    assert.equal(callbackResp.headers.get("cache-control"), "no-store");
+    assert.equal(callbackResp.headers.get("referrer-policy"), "no-referrer");
+
+    const localRedirectRaw = callbackResp.headers.get("location");
+    assert.ok(localRedirectRaw);
+    assert.ok(!localRedirectRaw.includes("ya29."));
+    assert.ok(!localRedirectRaw.includes("access_token"));
+    assert.ok(!localRedirectRaw.includes("refresh_token"));
+
+    const localRedirect = new URL(localRedirectRaw);
+    assert.equal(`${localRedirect.origin}${localRedirect.pathname}`, localCallback);
+    assert.equal(localRedirect.searchParams.get("state"), clientState);
+    const exchangeCode = localRedirect.searchParams.get("exchange_code");
+    assert.ok(exchangeCode && exchangeCode.length >= 32);
+    assert.equal(env.AUTH_STORE.lastTtls.get(`exchange_code:${exchangeCode}`), 60);
+
+    const exchangeResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: exchangeCode,
+          code_verifier: verifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      env,
+      { now: () => nowMs + 5_000 }
+    );
+    assert.equal(exchangeResp.status, 200);
+    assert.equal(exchangeResp.headers.get("cache-control"), "no-store");
+    const tokens = await exchangeResp.json();
+    assert.equal(tokens.access_token, "ya29.real-proxy-access-token");
+    assert.equal(tokens.refresh_token, "1//real-proxy-refresh-token");
+    assert.equal(tokens.expires_in, 3600);
+    assert.equal(tokens.token_type, "Bearer");
+
+    const replayResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: exchangeCode,
+          code_verifier: verifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      env,
+      { now: () => nowMs + 6_000 }
+    );
+    assert.equal(replayResp.status, 400);
+  });
+
+  it("rejects wrong PKCE code_verifier and expires exchange_code after 60 seconds", async () => {
+    const env = makeEnv();
+    const verifier = generateRandomToken(48);
+    const wrongVerifier = generateRandomToken(48);
+    const challenge = await computeS256CodeChallenge(verifier);
+    const localCallback = "http://127.0.0.1:8000/auth/callback";
+
+    const stubGoogleFetch = async () =>
+      new Response(
+        JSON.stringify({
+          access_token: "ya29.secret-token",
+          refresh_token: "1//secret-refresh",
+          expires_in: 3600,
+          token_type: "Bearer",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+
+    async function mintExchangeCode(nowMs) {
+      const loginUrl = new URL("https://auth.colab-agent.workers.dev/auth/login");
+      loginUrl.searchParams.set("redirect_uri", localCallback);
+      loginUrl.searchParams.set("code_challenge", challenge);
+      const loginResp = await handleRequest(new Request(loginUrl.toString()), env, {
+        now: () => nowMs,
+      });
+      const pState = new URL(loginResp.headers.get("location")).searchParams.get("state");
+      const cbResp = await handleRequest(
+        new Request(
+          `https://auth.colab-agent.workers.dev/auth/google/callback?code=c1&state=${encodeURIComponent(pState)}`
+        ),
+        env,
+        { fetchFn: stubGoogleFetch, now: () => nowMs }
+      );
+      return new URL(cbResp.headers.get("location")).searchParams.get("exchange_code");
+    }
+
+    const t0 = 1_700_000_000_000;
+    const codeA = await mintExchangeCode(t0);
+    const badVerifierResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: codeA,
+          code_verifier: wrongVerifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      env,
+      { now: () => t0 + 10_000 }
+    );
+    assert.equal(badVerifierResp.status, 400);
+
+    const retryAfterFail = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: codeA,
+          code_verifier: verifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      env,
+      { now: () => t0 + 11_000 }
+    );
+    assert.equal(retryAfterFail.status, 400);
+
+    const codeB = await mintExchangeCode(t0);
+    const expiredResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: codeB,
+          code_verifier: verifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      env,
+      { now: () => t0 + 61_000 }
+    );
+    assert.equal(expiredResp.status, 400);
+  });
+
+  it("POST /auth/refresh renews access_token server-side using GOOGLE_CLIENT_SECRET", async () => {
+    const env = makeEnv();
+
+    const emptyResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: "" }),
+      }),
+      env
+    );
+    assert.equal(emptyResp.status, 400);
+
+    const stubRefreshFetch = async (url, init) => {
+      assert.equal(String(url), GOOGLE_TOKEN_URL);
+      const form = new URLSearchParams(String(init.body));
+      assert.equal(form.get("grant_type"), "refresh_token");
+      assert.equal(form.get("refresh_token"), "1//stored-refresh-token");
+      assert.equal(form.get("client_id"), env.GOOGLE_CLIENT_ID);
+      assert.equal(form.get("client_secret"), env.GOOGLE_CLIENT_SECRET);
+      return new Response(
+        JSON.stringify({
+          access_token: "ya29.fresh-renewed-token",
+          expires_in: 3599,
+          token_type: "Bearer",
+          scope: REQUIRED_GOOGLE_SCOPES.join(" "),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const okResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: "1//stored-refresh-token" }),
+      }),
+      env,
+      { fetchFn: stubRefreshFetch }
+    );
+    assert.equal(okResp.status, 200);
+    assert.equal(okResp.headers.get("cache-control"), "no-store");
+    const data = await okResp.json();
+    assert.equal(data.access_token, "ya29.fresh-renewed-token");
+    assert.equal(data.expires_in, 3599);
+  });
+
+  it("handles OPTIONS preflight without wildcard CORS, enforces 405 Allow header, and returns 502 on upstream network errors", async () => {
+    const env = makeEnv();
+
+    const optResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "OPTIONS",
+      }),
+      env
+    );
+    assert.equal(optResp.status, 204);
+    assert.equal(optResp.headers.get("allow"), "POST, OPTIONS");
+    assert.equal(optResp.headers.get("access-control-allow-origin"), null);
+    assert.equal(optResp.headers.get("cache-control"), "no-store");
+
+    const badMethodResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "GET",
+      }),
+      env
+    );
+    assert.equal(badMethodResp.status, 405);
+    assert.equal(badMethodResp.headers.get("allow"), "POST, OPTIONS");
+
+    const failingFetch = async () => {
+      throw new Error("Simulated upstream timeout");
+    };
+    const refreshErrResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: "1//valid-refresh" }),
+      }),
+      env,
+      { fetchFn: failingFetch }
+    );
+    assert.equal(refreshErrResp.status, 502);
+    const errBody = await refreshErrResp.json();
+    assert.equal(errBody.error, "google_refresh_upstream_error");
+  });
+});
+
+describe("Vercel Serverless Zero-DB Stateless AES-256-GCM Cold-Start Flow", () => {
+  it("completes /auth/login -> /auth/google/callback -> /auth/exchange across 3 isolated cold-start Vercel invocations with ZERO KV", async () => {
+    resetWarmReplayCache();
+    const vercelProcessEnv = {
+      GOOGLE_CLIENT_ID: "vercel-client-id.apps.googleusercontent.com",
+      GOOGLE_CLIENT_SECRET: "vercel-super-secret-client-key-only-in-vercel",
+      VERCEL_PROJECT_PRODUCTION_URL: "colab-agent-auth.vercel.app",
+    };
+
+    const derivedEnv = buildVercelEnv(vercelProcessEnv);
+    assert.equal(detectStoreBackendKind(derivedEnv), "stateless_aes_gcm");
+    assert.equal(
+      derivedEnv.PUBLIC_CALLBACK_URL,
+      "https://colab-agent-auth.vercel.app/auth/google/callback"
+    );
+
+    const verifier = generateRandomToken(48);
+    const challenge = await computeS256CodeChallenge(verifier);
+    const clientState = "vercel-csrf-state-789";
+    const localCallback = "http://localhost:8000/auth/callback";
+    const t0 = 1_750_000_000_000;
+
+    // Cold-Start Instance #1: /api/auth/login (rewritten from /auth/login)
+    const loginUrl = new URL("https://colab-agent-auth.vercel.app/api/auth/login");
+    loginUrl.searchParams.set("redirect_uri", localCallback);
+    loginUrl.searchParams.set("code_challenge", challenge);
+    loginUrl.searchParams.set("code_challenge_method", "S256");
+    loginUrl.searchParams.set("state", clientState);
+
+    const loginResp = await forwardToAuthProxy(
+      new Request(loginUrl.toString()),
+      "/auth/login",
+      { now: () => t0, replayCache: new Map() },
+      vercelProcessEnv
+    );
+    assert.equal(loginResp.status, 302);
+    const googleUrl = new URL(loginResp.headers.get("location"));
+    assert.equal(
+      googleUrl.searchParams.get("redirect_uri"),
+      "https://colab-agent-auth.vercel.app/auth/google/callback"
+    );
+    const encryptedProxyState = googleUrl.searchParams.get("state");
+    assert.ok(encryptedProxyState && encryptedProxyState.startsWith("v1."));
+
+    // Cold-Start Instance #2: /api/auth/google/callback (fresh empty replayCache!)
+    const stubGoogleFetch = async (url, init) => {
+      assert.equal(String(url), GOOGLE_TOKEN_URL);
+      const form = new URLSearchParams(String(init.body));
+      assert.equal(
+        form.get("redirect_uri"),
+        "https://colab-agent-auth.vercel.app/auth/google/callback"
+      );
+      return new Response(
+        JSON.stringify({
+          access_token: "ya29.vercel-confidential-access-token",
+          refresh_token: "1//vercel-confidential-refresh-token",
+          expires_in: 3600,
+          token_type: "Bearer",
+          scope: REQUIRED_GOOGLE_SCOPES.join(" "),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const callbackResp = await forwardToAuthProxy(
+      new Request(
+        `https://colab-agent-auth.vercel.app/api/auth/google/callback?code=g-code-vercel&state=${encodeURIComponent(encryptedProxyState)}`
+      ),
+      "/auth/google/callback",
+      { fetchFn: stubGoogleFetch, now: () => t0 + 4_000, replayCache: new Map() },
+      vercelProcessEnv
+    );
+    assert.equal(callbackResp.status, 302);
+    const localRedirectRaw = callbackResp.headers.get("location");
+    assert.ok(localRedirectRaw);
+
+    // CRITICAL: Plaintext Google access/refresh tokens MUST NEVER appear in URL or envelope!
+    assert.ok(!localRedirectRaw.includes("ya29."));
+    assert.ok(!localRedirectRaw.includes("vercel-confidential-access-token"));
+    assert.ok(!localRedirectRaw.includes("vercel-confidential-refresh-token"));
+
+    const localRedirect = new URL(localRedirectRaw);
+    assert.equal(localRedirect.searchParams.get("state"), clientState);
+    const encryptedExchangeCode = localRedirect.searchParams.get("exchange_code");
+    assert.ok(encryptedExchangeCode && encryptedExchangeCode.startsWith("v1."));
+    assert.ok(!encryptedExchangeCode.includes("ya29."));
+
+    // Cold-Start Instance #3: /api/auth/exchange (fresh empty replayCache!)
+    const instance3ReplayCache = new Map();
+    const exchangeResp = await forwardToAuthProxy(
+      new Request("https://colab-agent-auth.vercel.app/api/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: encryptedExchangeCode,
+          code_verifier: verifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      "/auth/exchange",
+      { now: () => t0 + 10_000, replayCache: instance3ReplayCache },
+      vercelProcessEnv
+    );
+    assert.equal(exchangeResp.status, 200);
+    const tokens = await exchangeResp.json();
+    assert.equal(tokens.access_token, "ya29.vercel-confidential-access-token");
+    assert.equal(tokens.refresh_token, "1//vercel-confidential-refresh-token");
+
+    // Warm-instance replay on Instance #3 MUST be blocked via JTI cache
+    const warmReplayResp = await forwardToAuthProxy(
+      new Request("https://colab-agent-auth.vercel.app/api/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: encryptedExchangeCode,
+          code_verifier: verifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      "/auth/exchange",
+      { now: () => t0 + 11_000, replayCache: instance3ReplayCache },
+      vercelProcessEnv
+    );
+    assert.equal(warmReplayResp.status, 400);
+
+    // Direct Vercel /api/health handler sanity check
+    const healthResp = await vercelHealthGet(
+      new Request("https://colab-agent-auth.vercel.app/api/health")
+    );
+    assert.equal(healthResp.status, 200);
+    assert.deepEqual(await healthResp.json(), {
+      ok: true,
+      service: "colab-agent-auth-proxy",
+    });
+  });
+
+  it("rejects tampered AES-256-GCM envelope, expired 60s TTL, and wrong PKCE verifier in Stateless Vercel mode", async () => {
+    const vercelProcessEnv = {
+      GOOGLE_CLIENT_ID: "vercel-client-id.apps.googleusercontent.com",
+      GOOGLE_CLIENT_SECRET: "vercel-super-secret-client-key-only-in-vercel",
+      VERCEL_URL: "preview-colab-auth.vercel.app",
+    };
+
+    const verifier = generateRandomToken(48);
+    const wrongVerifier = generateRandomToken(48);
+    const challenge = await computeS256CodeChallenge(verifier);
+    const localCallback = "http://localhost:8000/auth/callback";
+    const t0 = 1_750_000_000_000;
+
+    const stubGoogleFetch = async () =>
+      new Response(
+        JSON.stringify({
+          access_token: "ya29.tamper-test-token",
+          refresh_token: "1//tamper-test-refresh",
+          expires_in: 3600,
+          token_type: "Bearer",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+
+    async function mintStatelessExchangeCode(nowMs) {
+      const loginUrl = new URL("https://preview-colab-auth.vercel.app/auth/login");
+      loginUrl.searchParams.set("redirect_uri", localCallback);
+      loginUrl.searchParams.set("code_challenge", challenge);
+      const loginResp = await forwardToAuthProxy(
+        new Request(loginUrl.toString()),
+        "/auth/login",
+        { now: () => nowMs, replayCache: new Map() },
+        vercelProcessEnv
+      );
+      const pState = new URL(loginResp.headers.get("location")).searchParams.get("state");
+      const cbResp = await forwardToAuthProxy(
+        new Request(
+          `https://preview-colab-auth.vercel.app/auth/google/callback?code=c2&state=${encodeURIComponent(pState)}`
+        ),
+        "/auth/google/callback",
+        { fetchFn: stubGoogleFetch, now: () => nowMs, replayCache: new Map() },
+        vercelProcessEnv
+      );
+      return new URL(cbResp.headers.get("location")).searchParams.get("exchange_code");
+    }
+
+    // 1. Tampered ciphertext MUST return 400 (flip first ciphertext char to guarantee byte change)
+    const code1 = await mintStatelessExchangeCode(t0);
+    const parts = code1.split(".");
+    const flippedFirstChar = parts[2].startsWith("A") ? "B" : "A";
+    const tampered = `${parts[0]}.${parts[1]}.${flippedFirstChar}${parts[2].slice(1)}`;
+
+    const tamperedResp = await forwardToAuthProxy(
+      new Request("https://preview-colab-auth.vercel.app/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: tampered,
+          code_verifier: verifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      "/auth/exchange",
+      { now: () => t0 + 5_000, replayCache: new Map() },
+      vercelProcessEnv
+    );
+    assert.equal(tamperedResp.status, 400);
+
+    // 2. Expired after 61 seconds (> 60s TTL) MUST return 400
+    const code2 = await mintStatelessExchangeCode(t0);
+    const expiredResp = await forwardToAuthProxy(
+      new Request("https://preview-colab-auth.vercel.app/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: code2,
+          code_verifier: verifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      "/auth/exchange",
+      { now: () => t0 + 61_000, replayCache: new Map() },
+      vercelProcessEnv
+    );
+    assert.equal(expiredResp.status, 400);
+
+    // 3. Wrong PKCE code_verifier MUST return 400
+    const code3 = await mintStatelessExchangeCode(t0);
+    const wrongPkceResp = await forwardToAuthProxy(
+      new Request("https://preview-colab-auth.vercel.app/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: code3,
+          code_verifier: wrongVerifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      "/auth/exchange",
+      { now: () => t0 + 5_000, replayCache: new Map() },
+      vercelProcessEnv
+    );
+    assert.equal(wrongPkceResp.status, 400);
+  });
+
+  it("supports Tier-2 Upstash / Vercel KV REST API with atomic SET EX + GETDEL", async () => {
+    const kvBacking = new Map();
+    const restUrl = "https://upstash-mock.vercel-storage.com";
+    const restToken = "upstash-secret-bearer";
+
+    const stubFetch = async (url, init) => {
+      if (String(url) === restUrl) {
+        assert.equal(init.headers.Authorization, `Bearer ${restToken}`);
+        const cmd = JSON.parse(String(init.body));
+        if (cmd[0] === "SET") {
+          kvBacking.set(cmd[1], cmd[2]);
+          return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+        }
+        if (cmd[0] === "GETDEL") {
+          const val = kvBacking.has(cmd[1]) ? kvBacking.get(cmd[1]) : null;
+          kvBacking.delete(cmd[1]);
+          return new Response(JSON.stringify({ result: val }), { status: 200 });
+        }
+      }
+      if (String(url) === GOOGLE_TOKEN_URL) {
+        return new Response(
+          JSON.stringify({
+            access_token: "ya29.upstash-token",
+            refresh_token: "1//upstash-refresh",
+            expires_in: 3600,
+            token_type: "Bearer",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const upstashEnv = {
+      GOOGLE_CLIENT_ID: "upstash-client-id.apps.googleusercontent.com",
+      GOOGLE_CLIENT_SECRET: "upstash-client-secret",
+      KV_REST_API_URL: restUrl,
+      KV_REST_API_TOKEN: restToken,
+      VERCEL_PROJECT_PRODUCTION_URL: "colab-upstash.vercel.app",
+    };
+    assert.equal(detectStoreBackendKind(buildVercelEnv(upstashEnv)), "upstash_rest_kv");
+
+    const verifier = generateRandomToken(48);
+    const challenge = await computeS256CodeChallenge(verifier);
+    const localCallback = "http://localhost:8000/auth/callback";
+    const t0 = 1_750_000_000_000;
+
+    const loginUrl = new URL("https://colab-upstash.vercel.app/auth/login");
+    loginUrl.searchParams.set("redirect_uri", localCallback);
+    loginUrl.searchParams.set("code_challenge", challenge);
+    const loginResp = await forwardToAuthProxy(
+      new Request(loginUrl.toString()),
+      "/auth/login",
+      { fetchFn: stubFetch, now: () => t0 },
+      upstashEnv
+    );
+    const pState = new URL(loginResp.headers.get("location")).searchParams.get("state");
+
+    const cbResp = await forwardToAuthProxy(
+      new Request(
+        `https://colab-upstash.vercel.app/auth/google/callback?code=c3&state=${encodeURIComponent(pState)}`
+      ),
+      "/auth/google/callback",
+      { fetchFn: stubFetch, now: () => t0 + 1_000 },
+      upstashEnv
+    );
+    const exCode = new URL(cbResp.headers.get("location")).searchParams.get("exchange_code");
+
+    const okResp = await forwardToAuthProxy(
+      new Request("https://colab-upstash.vercel.app/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: exCode,
+          code_verifier: verifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      "/auth/exchange",
+      { fetchFn: stubFetch, now: () => t0 + 2_000 },
+      upstashEnv
+    );
+    assert.equal(okResp.status, 200);
+    assert.equal((await okResp.json()).access_token, "ya29.upstash-token");
+
+    // Atomic GETDEL consumed the key -> replay MUST return 400
+    const replayResp = await forwardToAuthProxy(
+      new Request("https://colab-upstash.vercel.app/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: exCode,
+          code_verifier: verifier,
+          redirect_uri: localCallback,
+        }),
+      }),
+      "/auth/exchange",
+      { fetchFn: stubFetch, now: () => t0 + 3_000 },
+      upstashEnv
+    );
+    assert.equal(replayResp.status, 400);
+  });
+});

@@ -1,0 +1,26 @@
+[project]
+name = "colab-agent-ide"
+version = "2.0.0"
+description = "Colab Agent IDE (v2.0) — Isolated Colab GPU LLM & Autonomous Notebook IDE"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["backend"]
+testpaths = ["backend/tests", "tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+exclude = [
+    ".venv",
+    ".git",
+    "node_modules",
+    ".next",
+    "apps/desktop/src-tauri/target",
+    "apps/auth-proxy/dist",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W"]
+ignore = []

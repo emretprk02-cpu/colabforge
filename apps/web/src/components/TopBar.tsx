@@ -1,0 +1,420 @@
+"use client";
+
+import Image from "next/image";
+import {
+  AlertTriangle,
+  Clock,
+  Cpu,
+  Play,
+  PowerOff,
+  RefreshCw,
+  ShieldAlert,
+  Square,
+  WifiOff,
+  X,
+} from "lucide-react";
+import { useIdeStore } from "@/store/ideStore";
+import { cn, formatCountdown } from "@/lib/utils";
+import type { RuntimeShape } from "@/types/agent";
+
+interface TopBarProps {
+  onStartRuntime: () => void;
+  onStopRuntime: () => void;
+  onRefreshRuntime: () => void;
+  onExtendTime: () => void;
+  onReconnectWs: () => void;
+}
+
+export function TopBar({
+  onStartRuntime,
+  onStopRuntime,
+  onRefreshRuntime,
+  onExtendTime,
+  onReconnectWs,
+}: TopBarProps) {
+  const runtime = useIdeStore((s) => s.runtime);
+  const runtimeSpecs = useIdeStore((s) => s.runtimeSpecs);
+  const runtimeSpecsLoading = useIdeStore((s) => s.runtimeSpecsLoading);
+  const selectedAccelerator = useIdeStore((s) => s.selectedAccelerator);
+  const selectedShape = useIdeStore((s) => s.selectedShape);
+  const setSelectedGpuSpec = useIdeStore((s) => s.setSelectedGpuSpec);
+  const runtimeBusy = useIdeStore((s) => s.runtimeBusy);
+  const runtimeError = useIdeStore((s) => s.runtimeError);
+  const setRuntimeError = useIdeStore((s) => s.setRuntimeError);
+  const extendingTime = useIdeStore((s) => s.extendingTime);
+  const idleWarning = useIdeStore((s) => s.idleWarning);
+  const autoClosedNotice = useIdeStore((s) => s.autoClosedNotice);
+  const dismissAutoClosedNotice = useIdeStore((s) => s.dismissAutoClosedNotice);
+  const wsStatus = useIdeStore((s) => s.wsStatus);
+  const activeNotebook = useIdeStore((s) => s.activeNotebook);
+
+  const isRunning =
+    runtime?.state === "running" || runtime?.state === "warning_25m";
+  const isStartingOrStopping =
+    runtimeBusy ||
+    runtime?.state === "starting" ||
+    runtime?.state === "stopping";
+
+  const gpu = runtime?.gpu ?? null;
+  const systemRamTotalGb = runtime?.system_ram_total_gb ?? null;
+  const vramTotal = gpu?.vram_total_gb ?? 0;
+  const vramUsed = gpu?.vram_used_gb ?? 0;
+  const vramPercent =
+    vramTotal > 0 ? Math.min(100, Math.max(0, (vramUsed / vramTotal) * 100)) : 0;
+
+  const remainingSeconds = runtime?.remaining_seconds ?? 1800;
+  const showWarningBanner =
+    idleWarning !== null ||
+    runtime?.warning_active === true ||
+    runtime?.state === "warning_25m";
+
+  const countdownTone =
+    !isRunning
+      ? "text-zinc-500"
+      : remainingSeconds <= 60
+        ? "rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300"
+        : remainingSeconds <= 300
+          ? "rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300"
+          : "text-zinc-200";
+
+  const vramBarColor =
+    vramPercent >= 90
+      ? "bg-rose-500"
+      : vramPercent >= 75
+        ? "bg-amber-400"
+        : "bg-emerald-400";
+
+  const selectedSpecValue =
+    selectedAccelerator && selectedShape
+      ? `${selectedAccelerator}::${selectedShape}`
+      : "";
+
+  const isGpuSelectorLocked = isRunning || isStartingOrStopping;
+
+  const handleSpecSelectChange = (rawValue: string) => {
+    if (!rawValue) {
+      setSelectedGpuSpec(null, null);
+      return;
+    }
+    const separatorIdx = rawValue.indexOf("::");
+    if (separatorIdx < 0) return;
+    const acc = rawValue.slice(0, separatorIdx);
+    const shp = rawValue.slice(separatorIdx + 2) as RuntimeShape;
+    setSelectedGpuSpec(acc, shp);
+  };
+
+  return (
+    <header className="shrink-0 select-none">
+      {/* Main TopBar */}
+      <div className="flex h-12 items-center justify-between gap-3 border-b border-[#27272a] bg-[#11151c] px-3.5">
+        {/* Left: Brand + Active Notebook + WS Status */}
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex items-center gap-2">
+            <Image
+              src="/logo.png"
+              alt="ColabForge"
+              width={20}
+              height={20}
+              unoptimized
+              className="h-5 w-5 rounded object-cover"
+            />
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-sm font-semibold tracking-tight text-zinc-100">
+                ColabForge
+              </span>
+              <span className="font-mono text-[10px] text-zinc-500">v2.0</span>
+            </div>
+          </div>
+
+          <span className="h-3.5 w-px bg-white/10" />
+
+          {/* WS Indicator */}
+          <button
+            type="button"
+            onClick={wsStatus !== "connected" ? onReconnectWs : undefined}
+            title={
+              wsStatus === "connected"
+                ? "WebSocket bağlı (/ws/agent)"
+                : "WebSocket yeniden bağlan"
+            }
+            className={cn(
+              "flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition",
+              wsStatus === "connected"
+                ? "cursor-default text-zinc-400"
+                : wsStatus === "connecting"
+                  ? "bg-amber-500/10 text-amber-300"
+                  : "bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+            )}
+          >
+            {wsStatus === "connected" ? (
+              <>
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                <span>Canlı</span>
+              </>
+            ) : (
+              <>
+                <WifiOff className="h-3 w-3" />
+                <span>
+                  {wsStatus === "connecting" ? "Bağlanıyor" : "WS Koptu"}
+                </span>
+              </>
+            )}
+          </button>
+
+          {activeNotebook && (
+            <>
+              <span className="hidden h-3.5 w-px bg-white/10 lg:block" />
+              <span className="hidden max-w-[200px] truncate font-mono text-[11px] text-zinc-400 lg:block">
+                {activeNotebook.name}
+              </span>
+            </>
+          )}
+        </div>
+
+        {/* Center: Unified Live GPU + VRAM Bar + RAM + Watchdog 30:00 Countdown */}
+        <div className="flex items-center gap-2.5 text-xs">
+          {/* GPU Chip */}
+          <div className="flex items-center gap-1.5">
+            <Cpu
+              className={cn(
+                "h-3.5 w-3.5",
+                gpu ? "text-emerald-400" : "text-zinc-500"
+              )}
+            />
+            <span className="font-medium text-zinc-200">
+              {gpu ? gpu.name : "GPU Bağlı Değil"}
+            </span>
+            {gpu && (
+              <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                {gpu.vram_tier.replace("_CLASS", "")}
+              </span>
+            )}
+          </div>
+
+          <span className="hidden h-3.5 w-px bg-white/10 sm:block" />
+
+          {/* VRAM Progress Bar */}
+          <div className="hidden items-center gap-2 sm:flex">
+            <span className="text-[11px] font-medium text-zinc-500">VRAM</span>
+            <div className="h-1.5 w-20 overflow-hidden rounded-full bg-white/[0.08]">
+              <div
+                className={cn(
+                  "h-full rounded-full transition-all duration-300",
+                  vramBarColor
+                )}
+                style={{ width: `${vramPercent.toFixed(1)}%` }}
+              />
+            </div>
+            <span className="font-mono text-[11px] tabular-nums text-zinc-300">
+              {gpu
+                ? `${vramUsed.toFixed(1)} / ${vramTotal.toFixed(1)} GB`
+                : "— / — GB"}
+            </span>
+          </div>
+
+          {gpu && systemRamTotalGb !== null && (
+            <>
+              <span className="hidden h-3.5 w-px bg-white/10 xl:block" />
+              <div
+                title={`Gerçek ölçülen sistem RAM (/proc/meminfo): ${systemRamTotalGb.toFixed(2)} GB`}
+                className="hidden items-center gap-1.5 truncate font-mono text-[11px] text-zinc-300 xl:flex"
+              >
+                <span className="text-zinc-500">RAM</span>
+                <span className="tabular-nums text-zinc-200">
+                  {systemRamTotalGb.toFixed(1)} GB
+                </span>
+              </div>
+            </>
+          )}
+
+          <span className="h-3.5 w-px bg-white/10" />
+
+          {/* 30:00 Watchdog Countdown */}
+          <div
+            title="30 Dakikalık Otomatik GPU Koruma Sayacı"
+            className={cn(
+              "flex items-center gap-1.5 font-mono text-xs font-medium tabular-nums transition-colors",
+              countdownTone
+            )}
+          >
+            <Clock className="h-3.5 w-3.5" />
+            <span>{isRunning ? formatCountdown(remainingSeconds) : "30:00"}</span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onRefreshRuntime}
+            disabled={runtimeBusy || runtimeSpecsLoading}
+            title="GPU durumunu ve kullanılabilir Colab seçeneklerini yenile"
+            aria-label="GPU durumunu ve seçeneklerini yenile"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-50"
+          >
+            <RefreshCw
+              className={cn(
+                "h-3.5 w-3.5",
+                (runtimeBusy || runtimeSpecsLoading) && "animate-spin"
+              )}
+            />
+          </button>
+        </div>
+
+        {/* Right: GPU & High-RAM Spec Selector + Start / Stop Runtime Controls */}
+        <div className="flex items-center gap-2">
+          <div
+            title={
+              isGpuSelectorLocked
+                ? "GPU değiştirmek için önce oturumu durdurun"
+                : "~ değerler Colab'ın yayınladığı yaklaşık değerlerdir; oturum açılınca gerçek değerler ölçülür."
+            }
+            className="relative flex items-center"
+          >
+            <select
+              aria-label="Colab GPU ve High-RAM Seçici"
+              value={selectedSpecValue}
+              onChange={(e) => handleSpecSelectChange(e.target.value)}
+              disabled={isGpuSelectorLocked || runtimeSpecs.length === 0}
+              className={cn(
+                "h-8 max-w-[310px] truncate rounded-md border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 transition focus:border-white/25 focus:outline-none",
+                isGpuSelectorLocked || runtimeSpecs.length === 0
+                  ? "cursor-not-allowed opacity-60"
+                  : "cursor-pointer hover:border-white/20"
+              )}
+            >
+              {runtimeSpecs.length === 0 ? (
+                <option value="">
+                  {runtimeSpecsLoading
+                    ? "GPU seçenekleri yükleniyor..."
+                    : "GPU Profili Bekleniyor"}
+                </option>
+              ) : (
+                runtimeSpecs.map((spec) => {
+                  const optionVal = `${spec.accelerator}::${spec.shape}`;
+                  return (
+                    <option
+                      key={optionVal}
+                      value={optionVal}
+                      disabled={!spec.eligible}
+                      className="bg-[#11151c] text-zinc-100"
+                    >
+                      {spec.eligible ? spec.label : `${spec.label} (Kilitli)`}
+                    </option>
+                  );
+                })
+              )}
+            </select>
+          </div>
+
+          {!isRunning ? (
+            <button
+              type="button"
+              onClick={onStartRuntime}
+              disabled={isStartingOrStopping}
+              className="flex items-center gap-1.5 rounded-md bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              <span>
+                {isStartingOrStopping ? "Başlatılıyor..." : "Oturumu Başlat"}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onStopRuntime}
+              disabled={isStartingOrStopping}
+              className="flex items-center gap-1.5 rounded-md bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              <span>
+                {isStartingOrStopping ? "Durduruluyor..." : "Oturumu Durdur"}
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 25-Minute Idle Warning Notification Banner */}
+      {showWarningBanner && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/50 bg-amber-500/15 px-4 py-2 text-amber-100"
+        >
+          <div className="flex items-center gap-2.5 text-xs font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0 animate-pulse text-amber-400" />
+            <span>
+              {idleWarning?.message ??
+                runtime?.message ??
+                "25 dakikadır etkinlik algılanmadı. GPU çalışma zamanı 30. dakikada otomatik kapatılacak."}
+            </span>
+            <span className="rounded border border-amber-400/40 bg-amber-950/60 px-1.5 py-0.5 font-mono text-[11px] font-bold tabular-nums text-amber-300">
+              Kalan: {formatCountdown(idleWarning?.remaining_seconds ?? remainingSeconds)}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onExtendTime}
+            disabled={extendingTime}
+            className="flex items-center gap-1.5 rounded-md border border-amber-300/60 bg-amber-400 px-3 py-1 text-xs font-bold text-zinc-950 shadow-sm transition hover:bg-amber-300 disabled:opacity-60"
+          >
+            <Clock className="h-3.5 w-3.5" />
+            <span>{extendingTime ? "Uzatılıyor..." : "Süreyi Uzat"}</span>
+          </button>
+        </div>
+      )}
+
+      {/* 30-Minute Auto-Closed Banner */}
+      {autoClosedNotice && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 border-b border-rose-500/40 bg-rose-950/40 px-4 py-2 text-xs text-rose-200"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <PowerOff className="h-4 w-4 shrink-0 text-rose-400" />
+            <span className="font-semibold text-rose-100">
+              GPU Oturumu 30. Dakikada Otomatik Kapatıldı:
+            </span>
+            <span>{autoClosedNotice.reason}</span>
+            {autoClosedNotice.saved_notebook_path && (
+              <span className="rounded bg-[#0b0d10] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                Defter: {autoClosedNotice.saved_notebook_path}
+              </span>
+            )}
+            {autoClosedNotice.saved_log_path && (
+              <span className="rounded bg-[#0b0d10] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                Log: {autoClosedNotice.saved_log_path}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={dismissAutoClosedNotice}
+            className="rounded p-1 text-rose-300 hover:bg-rose-500/20"
+            aria-label="Kapat"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Runtime Error Inline Strip */}
+      {runtimeError && !showWarningBanner && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 py-1.5 text-xs text-rose-200"
+        >
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+            <span>{runtimeError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRuntimeError(null)}
+            className="rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
+            aria-label="Hata bildirimini kapat"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+    </header>
+  );
+}

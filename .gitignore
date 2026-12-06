@@ -1,0 +1,74 @@
+# ==============================================================================
+# Colab Agent IDE (v2.0) — Root .gitignore (Zero-Secret Repository Hygiene)
+# ==============================================================================
+
+# Environment & Secret Files (NEVER commit real secrets)
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+.dev.vars
+.dev.vars.*
+**/.dev.vars
+**/.dev.vars.*
+
+# Keys, Certificates & OAuth Credential Downloads
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+credentials*.json
+client_secret*.json
+**/credentials*.json
+**/client_secret*.json
+
+# Node.js / Next.js / TypeScript / Cloudflare Wrangler
+node_modules/
+**/node_modules/
+.next/
+**/.next/
+dist/
+**/dist/
+.wrangler/
+**/.wrangler/
+.vercel/
+**/.vercel/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Python / Virtual Environments / Test Caches
+.venv/
+venv/
+**/.venv/
+**/venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+**/.pytest_cache/
+.ruff_cache/
+**/.ruff_cache/
+.coverage
+htmlcov/
+
+# Rust / Tauri v2 Desktop Build Artifacts
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
+# OS & Editor Noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+.logs/
+*.lnk
