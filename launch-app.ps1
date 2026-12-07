@@ -26,6 +26,7 @@ if (-not (Test-Path $BootstrapScript)) {
     throw "Missing runtime bootstrap script: $BootstrapScript"
 }
 . $BootstrapScript
+Unblock-ProjectFiles -RootDir $RootDir
 
 function Test-PortInUse([int]$Port) {
     $listener = $null
@@ -69,10 +70,80 @@ function Find-AppBrowserExecutable {
         "C:\Program Files\Google\Chrome\Application\chrome.exe",
         "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
     )
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $candidates += (Join-Path $env:LOCALAPPDATA "Microsoft\Edge\Application\msedge.exe")
+        $candidates += (Join-Path $env:LOCALAPPDATA "Google\Chrome\Application\chrome.exe")
+    }
     foreach ($candidate in $candidates) {
-        if (Test-Path $candidate) { return $candidate }
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
     }
     return $null
+}
+
+function Get-ListeningPortProcessInfo([int]$Port) {
+    $owningPid = $null
+    if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
+        try {
+            $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($conn -and $conn.OwningProcess) {
+                $owningPid = [int]$conn.OwningProcess
+            }
+        } catch {
+        }
+    }
+    if (-not $owningPid) {
+        try {
+            $netstatLines = & netstat.exe -ano 2>$null
+            foreach ($line in $netstatLines) {
+                if ($line -match "^\s*TCP\s+\S+:$Port\s+\S+\s+LISTENING\s+(\d+)\s*$") {
+                    $owningPid = [int]$Matches[1]
+                    break
+                }
+            }
+        } catch {
+        }
+    }
+    $procName = "unknown"
+    if ($owningPid) {
+        try {
+            $p = Get-Process -Id $owningPid -ErrorAction SilentlyContinue
+            if ($p -and $p.ProcessName) {
+                $procName = $p.ProcessName
+            }
+        } catch {
+        }
+    } else {
+        $owningPid = "unknown"
+    }
+    return @{
+        Pid  = $owningPid
+        Name = $procName
+    }
+}
+
+function Get-AppProfileBrowserProcesses([string]$ProfileDir) {
+    if ([string]::IsNullOrWhiteSpace($ProfileDir)) { return @() }
+    $procs = $null
+    try {
+        if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
+            $procs = Get-CimInstance -ClassName Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue
+        } else {
+            $procs = Get-WmiObject -Class Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue
+        }
+    } catch {
+        try {
+            $procs = Get-WmiObject -Class Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue
+        } catch {
+            $procs = @()
+        }
+    }
+    $matched = @()
+    foreach ($p in @($procs)) {
+        if ($null -ne $p -and $p.CommandLine -and ($p.CommandLine.IndexOf($ProfileDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+            $matched += $p
+        }
+    }
+    return $matched
 }
 
 $StartedBackendProc = $null
@@ -90,7 +161,7 @@ try {
     $BackendPort = 8000
     $WebPort = $null
 
-    foreach ($candidatePort in @(3000, 3001)) {
+    foreach ($candidatePort in 3000..3010) {
         if (Test-FrontendHealthy -Port $candidatePort) {
             $WebPort = $candidatePort
             break
@@ -98,6 +169,10 @@ try {
     }
 
     $BackendHealthy = Test-BackendHealthy -Port $BackendPort
+    if (-not $BackendHealthy -and (Test-PortInUse -Port $BackendPort)) {
+        $conflict = Get-ListeningPortProcessInfo -Port $BackendPort
+        throw "Port $BackendPort is already in use by '$($conflict.Name)' (PID $($conflict.Pid)). Close it and relaunch ColabForge."
+    }
     $FrontendHealthy = ($null -ne $WebPort)
 
     # 2. Bootstrap Python/Node/.venv/node_modules automatically if either service needs launching
@@ -108,6 +183,11 @@ try {
 
     # 3. Start backend silently if not already healthy
     if (-not $BackendHealthy) {
+        if (Test-PortInUse -Port $BackendPort) {
+            $conflict = Get-ListeningPortProcessInfo -Port $BackendPort
+            throw "Port $BackendPort is already in use by '$($conflict.Name)' (PID $($conflict.Pid)). Close it and relaunch ColabForge."
+        }
+
         if ($null -eq $WebPort) {
             foreach ($p in 3000..3010) {
                 if (-not (Test-PortInUse -Port $p)) {
@@ -118,13 +198,29 @@ try {
             if ($null -eq $WebPort) { throw "No free port found between 3000 and 3010." }
         }
 
-        $env:FRONTEND_ORIGIN = "http://localhost:$WebPort"
-        $DefaultOrigins = "http://localhost:$WebPort,http://127.0.0.1:$WebPort,tauri://localhost,http://tauri.localhost"
-        if (-not $env:ALLOWED_ORIGINS) {
-            $env:ALLOWED_ORIGINS = $DefaultOrigins
-        } elseif (-not $env:ALLOWED_ORIGINS.Contains("http://localhost:$WebPort")) {
-            $env:ALLOWED_ORIGINS = "$($env:ALLOWED_ORIGINS),http://localhost:$WebPort,http://127.0.0.1:$WebPort"
+        $env:LOCAL_AUTH_CALLBACK_URL = "http://127.0.0.1:$BackendPort/auth/callback"
+        $env:FRONTEND_ORIGIN = "http://127.0.0.1:$WebPort"
+        $requiredOrigins = @(
+            "http://127.0.0.1:$WebPort",
+            "http://localhost:$WebPort",
+            "tauri://localhost",
+            "http://tauri.localhost"
+        )
+        $originList = New-Object System.Collections.Generic.List[string]
+        if ($env:ALLOWED_ORIGINS) {
+            foreach ($item in ($env:ALLOWED_ORIGINS -split ",")) {
+                $trimmed = $item.Trim()
+                if ($trimmed -and ($originList -notcontains $trimmed)) {
+                    $originList.Add($trimmed)
+                }
+            }
         }
+        foreach ($reqOrigin in $requiredOrigins) {
+            if ($originList -notcontains $reqOrigin) {
+                $originList.Add($reqOrigin)
+            }
+        }
+        $env:ALLOWED_ORIGINS = ($originList -join ",")
 
         $StartedBackendProc = Start-Process -FilePath $Deps.VenvPython `
             -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort") `
@@ -162,8 +258,8 @@ try {
             if ($null -eq $WebPort) { throw "No free port found between 3000 and 3010." }
         }
 
-        $env:NEXT_PUBLIC_API_URL = "http://localhost:$BackendPort"
-        $env:NEXT_PUBLIC_WS_URL = "ws://localhost:$BackendPort/ws/agent"
+        $env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:$BackendPort"
+        $env:NEXT_PUBLIC_WS_URL = "ws://127.0.0.1:$BackendPort/ws/agent"
         $NextBin = Join-Path $WebDir "node_modules\.bin\next.cmd"
         $StartedFrontendProc = Start-Process -FilePath $NextBin `
             -ArgumentList @("dev", "--hostname", "127.0.0.1", "--port", "$WebPort") `
@@ -174,7 +270,7 @@ try {
             -PassThru
 
         $webReady = $false
-        for ($i = 0; $i -lt 90; $i++) {
+        for ($i = 0; $i -lt 240; $i++) {
             if ($StartedFrontendProc.HasExited) {
                 throw "ColabForge UI failed to start. See .logs/frontend.err.log."
             }
@@ -190,7 +286,7 @@ try {
     }
 
     # 5. Open dedicated frameless app window (zero browser tabs/address bar)
-    $AppUrl = "http://localhost:$WebPort"
+    $AppUrl = "http://127.0.0.1:$WebPort"
     $BrowserExe = Find-AppBrowserExecutable
     if ($BrowserExe) {
         $ProfileDir = Join-Path $env:LOCALAPPDATA "ColabForge\AppProfile"
@@ -203,11 +299,18 @@ try {
                 "--user-data-dir=$ProfileDir",
                 "--window-size=1440,920",
                 "--no-first-run",
-                "--no-default-browser-check"
+                "--no-default-browser-check",
+                "--disable-features=msEdgeSidebarV2"
             ) `
             -PassThru
-        if ($null -ne $AppProc) {
-            Wait-Process -Id $AppProc.Id -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 16; $i++) {
+            if (@(Get-AppProfileBrowserProcesses -ProfileDir $ProfileDir).Count -gt 0) {
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        while (($null -ne $AppProc -and -not $AppProc.HasExited) -or (@(Get-AppProfileBrowserProcesses -ProfileDir $ProfileDir).Count -gt 0)) {
+            Start-Sleep -Seconds 2
         }
     } else {
         Start-Process $AppUrl

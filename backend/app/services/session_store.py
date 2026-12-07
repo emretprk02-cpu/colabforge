@@ -32,6 +32,8 @@ class OAuthStateRecord:
     state: str
     code_verifier: str
     created_at: float = field(default_factory=time.time)
+    redirect_uri: Optional[str] = None
+    frontend_origin: Optional[str] = None
 
 
 class SessionData:
@@ -141,12 +143,19 @@ class SessionStore:
         self._oauth_states: dict[str, OAuthStateRecord] = {}
         self._lock = threading.RLock()
 
-    def create_oauth_state(self) -> OAuthStateRecord:
+    def create_oauth_state(
+        self,
+        *,
+        redirect_uri: Optional[str] = None,
+        frontend_origin: Optional[str] = None,
+    ) -> OAuthStateRecord:
         now = time.time()
         record = OAuthStateRecord(
             state=secrets.token_urlsafe(32),
             code_verifier=secrets.token_urlsafe(64),
             created_at=now,
+            redirect_uri=redirect_uri,
+            frontend_origin=frontend_origin,
         )
         with self._lock:
             self._prune_oauth_states_locked(now)

@@ -201,6 +201,11 @@ function LoginContent() {
           </span>
         </button>
 
+        <p className="mt-3 text-center text-[11px] leading-relaxed text-zinc-400">
+          İlk girişte Google &quot;Bu uygulama doğrulanmadı&quot; uyarısı çıkarsa
+          Gelişmiş → ColabForge&apos;a git adımıyla güvenle devam edebilirsiniz.
+        </p>
+
         {/* Security footer */}
         <div className="mt-5 flex items-center justify-between border-t border-[#27272a] pt-4 text-[11px] text-zinc-500">
           <span className="flex items-center gap-1.5">

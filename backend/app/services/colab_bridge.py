@@ -834,7 +834,9 @@ class ColabBridge:
                     "Google Colab şu an hesabına GPU atayamadı. Olası sebepler: seçilen GPU için boş "
                     "kapasite yok, Colab GPU kullanım kotan doldu veya açık kalmış başka bir Colab "
                     f"runtime'ın var. Denenen GPU'lar: {tried_text}. Farklı bir GPU seç, "
-                    "colab.research.google.com üzerindeki açık runtime'ları kapat veya bir süre sonra tekrar dene."
+                    "colab.research.google.com üzerindeki açık runtime'ları kapat veya bir süre sonra tekrar dene. "
+                    "İlk kez yeni bir Google hesabıyla bağlanıyorsanız önce https://colab.research.google.com "
+                    "adresini bir kez açıp kullanım koşullarını onaylayın."
                 ),
             )
         if reason == "RESOURCE_EXHAUSTED":

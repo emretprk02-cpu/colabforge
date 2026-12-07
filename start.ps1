@@ -217,7 +217,12 @@ if (-not (Test-Path $VenvPython)) {
 
 if (-not $SkipInstall) {
     Write-Info "Installing/verifying backend Python dependencies..."
-    & $VenvPython -m pip install --quiet -r (Join-Path $BackendDir "requirements.txt")
+    $ReqRuntimePath = Join-Path $BackendDir "requirements-runtime.txt"
+    $ReqPath = if (Test-Path $ReqRuntimePath) { $ReqRuntimePath } else { Join-Path $BackendDir "requirements.txt" }
+    & $VenvPython -m pip install --disable-pip-version-check --prefer-binary --quiet -r $ReqPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "pip install failed for $ReqPath."
+    }
 }
 
 # 6. Prepare Frontend Node.js dependencies

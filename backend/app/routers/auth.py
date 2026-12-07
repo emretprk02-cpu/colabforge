@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import time
 from typing import Literal, Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse, urlunparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -36,10 +36,58 @@ GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 OAUTH_STATE_COOKIE_NAME = "colab_oauth_state"
 OAUTH_STATE_COOKIE_MAX_AGE = 600
 FORBIDDEN_TOKEN_QUERY_KEYS = frozenset({"access_token", "refresh_token", "id_token", "token"})
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1")
 
 
 def get_oauth_http_client() -> Optional[httpx.AsyncClient]:
     return None
+
+
+def _extract_request_hostname(request: Request) -> str:
+    raw_host = request.url.hostname
+    if not raw_host:
+        host_hdr = (request.headers.get("host") or "").strip()
+        if host_hdr:
+            raw_host = host_hdr.split(":", 1)[0]
+    return (raw_host or "").strip().lower()
+
+
+def _resolve_loopback_targets(request: Request, settings: Settings) -> tuple[str, str]:
+    """
+    Preserve loopback host parity (localhost vs 127.0.0.1) for OAuth callback
+    and frontend redirect while strictly enforcing the CORS origin allowlist.
+    """
+    redirect_uri = settings.local_auth_callback_url
+    frontend_origin = settings.frontend_origin.rstrip("/")
+    req_host = _extract_request_hostname(request)
+
+    if req_host in _LOOPBACK_HOSTS:
+        parsed_cb = urlparse(redirect_uri)
+        cb_scheme = parsed_cb.scheme.lower()
+        cb_host = (parsed_cb.hostname or "").lower()
+        if (
+            cb_scheme in ("http", "https")
+            and cb_host in _LOOPBACK_HOSTS
+            and parsed_cb.path == "/auth/callback"
+        ):
+            netloc = f"{req_host}:{parsed_cb.port}" if parsed_cb.port else req_host
+            redirect_uri = urlunparse(parsed_cb._replace(netloc=netloc))
+
+    origin_hdr = (request.headers.get("origin") or "").strip().rstrip("/")
+    allowed_cors = {origin.rstrip("/") for origin in settings.cors_origins}
+    if origin_hdr and origin_hdr in allowed_cors:
+        frontend_origin = origin_hdr
+    elif req_host in _LOOPBACK_HOSTS:
+        parsed_fe = urlparse(frontend_origin)
+        fe_scheme = parsed_fe.scheme.lower()
+        fe_host = (parsed_fe.hostname or "").lower()
+        if fe_scheme == "http" and fe_host in _LOOPBACK_HOSTS:
+            candidate_netloc = f"{req_host}:{parsed_fe.port}" if parsed_fe.port else req_host
+            candidate = f"http://{candidate_netloc}"
+            if candidate in allowed_cors:
+                frontend_origin = candidate
+
+    return redirect_uri, frontend_origin
 
 
 def _pkce_code_challenge(code_verifier: str) -> str:
@@ -52,10 +100,11 @@ def build_auth_proxy_login_url(
     settings: Settings,
     state: str,
     code_verifier: str,
+    redirect_uri: Optional[str] = None,
 ) -> str:
     proxy_login_url = f"{settings.auth_proxy_url.rstrip('/')}/auth/login"
     params = {
-        "redirect_uri": settings.local_auth_callback_url,
+        "redirect_uri": redirect_uri or settings.local_auth_callback_url,
         "code_challenge": _pkce_code_challenge(code_verifier),
         "code_challenge_method": "S256",
         "state": state,
@@ -105,11 +154,16 @@ async def auth_login(
 ) -> Response | OAuthLoginUrlResponse:
     reject_sid_in_query(request.query_params)
 
-    state_record = store.create_oauth_state()
+    redirect_uri, frontend_origin = _resolve_loopback_targets(request, settings)
+    state_record = store.create_oauth_state(
+        redirect_uri=redirect_uri,
+        frontend_origin=frontend_origin,
+    )
     authorization_url = build_auth_proxy_login_url(
         settings=settings,
         state=state_record.state,
         code_verifier=state_record.code_verifier,
+        redirect_uri=redirect_uri,
     )
 
     if mode == "json":
@@ -179,7 +233,7 @@ async def auth_callback(
             json={
                 "exchange_code": exchange_code,
                 "code_verifier": state_record.code_verifier,
-                "redirect_uri": settings.local_auth_callback_url,
+                "redirect_uri": state_record.redirect_uri or settings.local_auth_callback_url,
             },
         )
         if exchange_resp.status_code != 200:
@@ -230,8 +284,9 @@ async def auth_callback(
     )
 
     # Redirect cleanly to frontend origin with NO token or sid in URL
+    target_origin = (state_record.frontend_origin or settings.frontend_origin).rstrip("/")
     redirect = RedirectResponse(
-        url=f"{settings.frontend_origin.rstrip('/')}/",
+        url=f"{target_origin}/",
         status_code=status.HTTP_302_FOUND,
     )
     set_session_cookie(redirect, session.session_id, settings)

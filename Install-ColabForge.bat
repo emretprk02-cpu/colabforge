@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul
 title ColabForge - Kurulum ve Masaustu Kisayolu
 echo.
 echo [ColabForge] Ortam hazirlaniyor (Python 3.12 / Node.js 22 / bagimliliklar eksikse otomatik kurulur)...

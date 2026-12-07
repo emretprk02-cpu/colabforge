@@ -93,10 +93,53 @@ function Import-DotEnv([string]$FilePath) {
     }
 }
 
+function Unblock-ProjectFiles([string]$RootDir) {
+    if ([string]::IsNullOrWhiteSpace($RootDir) -or -not (Test-Path -LiteralPath $RootDir)) {
+        return
+    }
+    $excludedDirs = @(".venv", "node_modules", ".next", ".git")
+    $extensions = @(".ps1", ".bat", ".vbs", ".sh")
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($RootDir)
+
+    while ($stack.Count -gt 0) {
+        $currentDir = $stack.Pop()
+        $items = Get-ChildItem -LiteralPath $currentDir -Force -ErrorAction SilentlyContinue
+        foreach ($item in $items) {
+            if ($item.PSIsContainer) {
+                if ($excludedDirs -notcontains $item.Name) {
+                    $stack.Push($item.FullName)
+                }
+            } else {
+                $ext = $item.Extension
+                if ($ext -and ($extensions -contains $ext.ToLowerInvariant())) {
+                    Unblock-File -LiteralPath $item.FullName -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+}
+
+function Get-CpuArchitecture {
+    $arch = $env:PROCESSOR_ARCHITEW6432
+    if ([string]::IsNullOrWhiteSpace($arch)) {
+        $arch = $env:PROCESSOR_ARCHITECTURE
+    }
+    if ($null -eq $arch) { $arch = "" }
+    $norm = $arch.Trim().ToUpperInvariant()
+    if ($norm -eq "ARM64") {
+        return "arm64"
+    }
+    if ($norm -eq "AMD64") {
+        return "amd64"
+    }
+    throw "64-bit Windows (x64 or ARM64) is required for ColabForge (Node.js 22 LTS)."
+}
+
 function Test-ValidPythonExe([string]$ExePath) {
-    if (-not $ExePath) { return $false }
+    if ([string]::IsNullOrWhiteSpace($ExePath)) { return $false }
     if ($ExePath -like "*\WindowsApps\*") { return $false }
-    if (-not (Test-Path $ExePath)) { return $false }
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $false }
     try {
         & $ExePath -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null | Out-Null
         return ($LASTEXITCODE -eq 0)
@@ -107,37 +150,62 @@ function Test-ValidPythonExe([string]$ExePath) {
 
 function Find-RealPython([string]$RootDir) {
     $candidates = New-Object System.Collections.Generic.List[string]
+    $searchRoots = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $searchRoots += (Join-Path $env:LOCALAPPDATA "Programs\Python")
+    }
+    $searchRoots += "C:\Program Files"
+    $searchRoots += "C:\"
 
-    foreach ($baseRoot in @(
-        (Join-Path $env:LOCALAPPDATA "Programs\Python"),
-        "C:\Program Files",
-        "C:\"
-    )) {
-        if ($baseRoot -and (Test-Path $baseRoot)) {
+    # 1) Python 3.12 across standard roots
+    foreach ($baseRoot in $searchRoots) {
+        if ($baseRoot -and (Test-Path -LiteralPath $baseRoot)) {
+            $candidates.Add((Join-Path $baseRoot "Python312\python.exe"))
+        }
+    }
+
+    # 2) Python 3.11 across standard roots
+    foreach ($baseRoot in $searchRoots) {
+        if ($baseRoot -and (Test-Path -LiteralPath $baseRoot)) {
+            $candidates.Add((Join-Path $baseRoot "Python311\python.exe"))
+        }
+    }
+
+    # 3) Any other Python3* (>= 3.11), sorted descending
+    foreach ($baseRoot in $searchRoots) {
+        if ($baseRoot -and (Test-Path -LiteralPath $baseRoot)) {
             $dirs = Get-ChildItem -Path $baseRoot -Directory -Filter "Python3*" -ErrorAction SilentlyContinue |
                 Sort-Object Name -Descending
             foreach ($d in $dirs) {
-                $candidates.Add((Join-Path $d.FullName "python.exe"))
+                if ($d.Name -ne "Python312" -and $d.Name -ne "Python311") {
+                    $candidates.Add((Join-Path $d.FullName "python.exe"))
+                }
             }
         }
     }
 
+    # 4) py.exe -3.12 then py.exe -3
     $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
     if ($pyLauncher) {
-        try {
-            $resolved = (& $pyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
-            if ($resolved) { $candidates.Add($resolved.Trim()) }
-        } catch {
+        foreach ($pyArg in @("-3.12", "-3")) {
+            try {
+                $resolved = (& $pyLauncher.Source $pyArg -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
+                if ($resolved) { $candidates.Add($resolved.Trim()) }
+            } catch {
+            }
         }
     }
 
+    # 5) python / python3 in PATH
     foreach ($cmdName in @("python", "python3")) {
-        $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
-        if ($cmd -and $cmd.Source) {
-            $candidates.Add($cmd.Source)
+        foreach ($cmd in @(Get-Command $cmdName -All -ErrorAction SilentlyContinue)) {
+            if ($cmd -and $cmd.Source) {
+                $candidates.Add($cmd.Source)
+            }
         }
     }
 
+    # 6) Project .venv fallback
     if ($RootDir) {
         $candidates.Add((Join-Path $RootDir "backend\.venv\Scripts\python.exe"))
     }
@@ -154,13 +222,15 @@ function Ensure-Python([string]$RootDir, [switch]$VerboseProgress) {
     $found = Find-RealPython -RootDir $RootDir
     if ($found) { return $found }
 
+    $arch = Get-CpuArchitecture
     if ($VerboseProgress) {
-        Write-Host "[ColabForge] Python 3.11+ not found. Downloading and installing Python 3.12.8 (no admin required)..." -ForegroundColor Yellow
+        Write-Host "[ColabForge] Python 3.11+ not found. Downloading and installing Python 3.12.8 ($arch, no admin required)..." -ForegroundColor Yellow
     }
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $installerUrl = "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe"
-    $installerPath = Join-Path $env:TEMP "colabforge-python-3.12.8-amd64.exe"
+    $installerFile = "python-3.12.8-$arch.exe"
+    $installerUrl = "https://www.python.org/ftp/python/3.12.8/$installerFile"
+    $installerPath = Join-Path $env:TEMP "colabforge-$installerFile"
 
     Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath -UseBasicParsing
     $proc = Start-Process -FilePath $installerPath `
@@ -213,8 +283,11 @@ function Ensure-Node([switch]$VerboseProgress) {
     $found = Find-RealNode
     if ($found) { return $found }
 
+    $arch = Get-CpuArchitecture
+    $nodeArch = if ($arch -eq "arm64") { "win-arm64" } else { "win-x64" }
+
     if ($VerboseProgress) {
-        Write-Host "[ColabForge] Node.js not found. Downloading portable Node.js 22 LTS (no admin required)..." -ForegroundColor Yellow
+        Write-Host "[ColabForge] Node.js not found. Downloading portable Node.js 22 LTS ($nodeArch, no admin required)..." -ForegroundColor Yellow
     }
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -228,7 +301,7 @@ function Ensure-Node([switch]$VerboseProgress) {
     } catch {
     }
 
-    $zipUrl = "https://nodejs.org/dist/$nodeVersion/node-$nodeVersion-win-x64.zip"
+    $zipUrl = "https://nodejs.org/dist/$nodeVersion/node-$nodeVersion-$nodeArch.zip"
     $zipPath = Join-Path $env:TEMP "colabforge-node-$nodeVersion.zip"
     $extractStage = Join-Path $env:TEMP "colabforge-node-stage"
     $targetDir = Join-Path $env:LOCALAPPDATA "Programs\nodejs"
@@ -278,14 +351,16 @@ function Ensure-ProjectDependencies([string]$RootDir, [switch]$VerboseProgress) 
         }
     }
 
+    $ReqRuntimePath = Join-Path $BackendDir "requirements-runtime.txt"
+    $ReqPath = if (Test-Path $ReqRuntimePath) { $ReqRuntimePath } else { Join-Path $BackendDir "requirements.txt" }
     & $VenvPython -c "import fastapi, uvicorn, cryptography, httpx, pydantic_settings" 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) {
         if ($VerboseProgress) {
             Write-Host "[ColabForge] Installing Python backend packages (first run may take 1-2 minutes)..." -ForegroundColor Cyan
         }
-        & $VenvPython -m pip install --disable-pip-version-check --prefer-binary --quiet -r (Join-Path $BackendDir "requirements.txt")
+        & $VenvPython -m pip install --disable-pip-version-check --prefer-binary --quiet -r $ReqPath
         if ($LASTEXITCODE -ne 0) {
-            throw "pip install failed for backend/requirements.txt."
+            throw "pip install failed for $ReqPath."
         }
     }
 

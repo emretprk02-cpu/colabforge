@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ColabForge
+Comment=ColabForge - GPU AI Coding IDE
+Exec=bash -lc 'DIR="$(dirname "%k")"; if [ -f "$DIR/launch-app.sh" ]; then exec bash "$DIR/launch-app.sh"; else exec bash "/path/to/colab-agent-ide/launch-app.sh"; fi'
+Icon=apps/desktop/src-tauri/icons/icon.png
+Terminal=false
+Categories=Development;IDE;
+StartupNotify=true

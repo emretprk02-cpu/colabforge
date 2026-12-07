@@ -21,30 +21,56 @@ import {
 const DEFAULT_API_URL = "http://localhost:8000";
 const DEFAULT_WS_URL = "ws://localhost:8000/ws/agent";
 
+function alignLoopbackUrl(rawUrl: string): string {
+  if (typeof window === "undefined") {
+    return rawUrl;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    const pageHost = window.location.hostname;
+    const targetHost = parsed.hostname;
+    if (
+      (pageHost === "localhost" || pageHost === "127.0.0.1") &&
+      (targetHost === "localhost" || targetHost === "127.0.0.1") &&
+      pageHost !== targetHost
+    ) {
+      parsed.hostname = pageHost;
+      return parsed.toString();
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function getApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_URL?.trim();
   const base = configured && configured.length > 0 ? configured : DEFAULT_API_URL;
-  return base.replace(/\/+$/, "");
+  return alignLoopbackUrl(base).replace(/\/+$/, "");
 }
 
 export function getWsAgentUrl(): string {
   const configuredWs = process.env.NEXT_PUBLIC_WS_URL?.trim();
   if (configuredWs && configuredWs.length > 0) {
-    return configuredWs;
+    return alignLoopbackUrl(configuredWs);
   }
 
   const configuredApi = process.env.NEXT_PUBLIC_API_URL?.trim();
   if (configuredApi && configuredApi.length > 0) {
     const cleanApi = configuredApi.replace(/\/+$/, "");
     if (cleanApi.startsWith("https://")) {
-      return `wss://${cleanApi.slice("https://".length)}${API_ROUTES.WS_AGENT}`;
+      return alignLoopbackUrl(
+        `wss://${cleanApi.slice("https://".length)}${API_ROUTES.WS_AGENT}`
+      );
     }
     if (cleanApi.startsWith("http://")) {
-      return `ws://${cleanApi.slice("http://".length)}${API_ROUTES.WS_AGENT}`;
+      return alignLoopbackUrl(
+        `ws://${cleanApi.slice("http://".length)}${API_ROUTES.WS_AGENT}`
+      );
     }
   }
 
-  return DEFAULT_WS_URL;
+  return alignLoopbackUrl(DEFAULT_WS_URL);
 }
 
 export class ApiError extends Error {

@@ -59,6 +59,8 @@ colabforge/
 
 Out of the box, ColabForge connects to the live public stateless Auth Proxy (`https://auth-proxy-steel.vercel.app`) — no extra OAuth setup is required to try it.
 
+> **First Sign-In Note:** If Google displays *"Google hasn't verified this app"*, click **Advanced → Go to ColabForge** to continue. The default shared Auth Proxy supports up to **100 users** under Google's unverified OAuth app cap; self-hosting `apps/auth-proxy` removes this limit.
+
 If you prefer hosting your own Auth Proxy:
 
 1. Deploy `apps/auth-proxy/` to **Vercel** (set **Root Directory** to `apps/auth-proxy`) or Cloudflare Workers.
@@ -75,9 +77,10 @@ First launch automatically creates `backend/.env` configured for the default pub
 
 #### 3. Launch ColabForge
 
-* **Windows Standalone Desktop App (Recommended — Zero Manual Prerequisites):**
-  1. Double-click `Install-ColabForge.bat` once. It automatically installs **Python 3.12** and **Node.js 22** if missing (no admin rights required), sets up all dependencies, and creates the **ColabForge** Desktop & Start Menu icon.
-  2. Double-click the **ColabForge** logo to launch directly in its own standalone window without browser tabs or terminal windows.
+* **Windows 11 Standalone Desktop App (x64 & ARM64 — Zero Manual Prerequisites):**
+  1. Double-click `Install-ColabForge.bat` once. It automatically installs **Python 3.12** and **Node.js 22** (matching x64 or ARM64) if missing (no admin rights required), sets up all dependencies, and creates the **ColabForge** Windows 11 Desktop & Start Menu shortcut.
+  2. Double-click the **ColabForge** icon to launch directly in its own standalone window without browser tabs or terminal windows.
+* **macOS / Linux Standalone App:** Run `./launch-app.sh` (or double-click `ColabForge.command` on macOS / `ColabForge.desktop` on Linux) to start in a standalone app window.
 * **Windows CLI:** `.\start.ps1` (use `.\start.ps1 -WebPort 3001` if port `3000` is busy)
 * **Linux / macOS CLI:** `./start.sh`
 * **Docker Compose:** `docker compose up --build`
@@ -115,6 +118,8 @@ First launch automatically creates `backend/.env` configured for the default pub
 
 ColabForge varsayılan olarak herkese açık canlı Auth Proxy (`https://auth-proxy-steel.vercel.app`) ile kutudan çıktığı anda giriş yapmaya hazırdır.
 
+> **İlk Giriş Notu:** Google ile ilk kez giriş yaparken *"Google hasn't verified this app"* (*"Google bu uygulamayı doğrulamadı"*) uyarısı görünürse **Advanced → Go to ColabForge** (Gelişmiş → ColabForge'a git) seçeneğine tıklayın. Varsayılan paylaşımlı Auth Proxy, Google'ın doğrulanmamış OAuth uygulaması kotası kapsamında en fazla **100 kullanıcı** destekler; `apps/auth-proxy` projesini kendi sunucunuzda barındırmak bu sınırı kaldırır.
+
 İstersen kendi Auth Proxy kopyanı da kurabilirsin:
 
 1. `apps/auth-proxy/` klasörünü **Vercel** (Root Directory: `apps/auth-proxy`) veya Cloudflare Workers üzerine dağıtın.
@@ -131,9 +136,10 @@ ColabForge varsayılan olarak herkese açık canlı Auth Proxy (`https://auth-pr
 
 #### 3. Çalıştırma
 
-* **Windows Masaüstü Uygulaması (Önerilen — Sıfır Ön Kurulum):**
-  1. Kök dizindeki `Install-ColabForge.bat` dosyasına bir kez çift tıklayın. Bilgisayarda eksikse **Python 3.12** ve **Node.js 22** yönetici izni gerekmeden otomatik indirilir, tüm bağımlılıklar hazırlanır ve masaüstünde **ColabForge** logosu oluşturulur.
-  2. Masaüstünde oluşan **ColabForge** logosuna tıklayıp uygulamayı tarayıcı sekmesiz kendi penceresinde başlatın.
+* **Windows 11 Masaüstü Uygulaması (x64 & ARM64 — Sıfır Ön Kurulum):**
+  1. Kök dizindeki `Install-ColabForge.bat` dosyasına bir kez çift tıklayın. Bilgisayarda eksikse **Python 3.12** ve **Node.js 22** (x64 veya ARM64 mimarisine uygun şekilde) yönetici izni gerekmeden otomatik indirilir, tüm bağımlılıklar hazırlanır ve Windows 11 Masaüstü & Başlat Menüsü üzerinde **ColabForge** kısayolu oluşturulur.
+  2. Oluşan **ColabForge** kısayoluna tıklayıp uygulamayı tarayıcı sekmesiz kendi penceresinde başlatın.
+* **macOS / Linux Masaüstü Uygulaması:** Tek pencereli bağımsız uygulama olarak başlatmak için `./launch-app.sh` çalıştırın (veya macOS'ta `ColabForge.command`, Linux'ta `ColabForge.desktop` dosyasına çift tıklayın).
 * **Windows Komut Satırı:** `.\start.ps1` (port `3000` doluysa `.\start.ps1 -WebPort 3001`)
 * **Linux / macOS:** `./start.sh`
 * **Docker Compose:** `docker compose up --build`

@@ -194,3 +194,97 @@ def test_auth_callback_pkce_exchange_encrypted_session_refresh_and_logout() -> N
 
     after_logout = client.get("/auth/me")
     assert after_logout.status_code == 401
+
+
+def test_auth_loopback_host_and_origin_parity_with_strict_cors_guard() -> None:
+    settings = Settings(
+        auth_proxy_url="https://auth.colab-agent.workers.dev",
+        local_auth_callback_url="http://localhost:8000/auth/callback",
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000,http://127.0.0.1:3000,tauri://localhost",
+        cookie_secure=False,
+        watchdog_shared_secret="super-secret-watchdog-token",
+    )
+    store = SessionStore(secret_key=settings.session_secret_key)
+    exchange_redirect_uris: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://auth.colab-agent.workers.dev/auth/exchange":
+            body = json.loads(request.content.decode("utf-8"))
+            exchange_redirect_uris.append(body["redirect_uri"])
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "ya29.loopback-token",
+                    "refresh_token": "1//loopback-refresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                },
+            )
+        if str(request.url) == "https://www.googleapis.com/oauth2/v2/userinfo":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "google-sub-loopback",
+                    "email": "loopback@example.com",
+                    "name": "Loopback User",
+                    "verified_email": True,
+                },
+            )
+        return httpx.Response(404)
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_oauth_http_client] = lambda: async_client
+
+    # 1) 127.0.0.1 host + allowlisted 127.0.0.1 origin preserves exact loopback parity
+    client_127 = TestClient(app)
+    login_resp = client_127.get(
+        "/auth/login?mode=json",
+        headers={
+            "Host": "127.0.0.1:8000",
+            "Origin": "http://127.0.0.1:3000",
+        },
+    )
+    assert login_resp.status_code == 200
+    login_data = login_resp.json()
+    query = parse_qs(urlparse(login_data["authorization_url"]).query)
+    assert query["redirect_uri"] == ["http://127.0.0.1:8000/auth/callback"]
+
+    cb_resp = client_127.get(
+        f"/auth/callback?exchange_code=loopback-code-1&state={login_data['state']}",
+        headers={"Host": "127.0.0.1:8000"},
+        follow_redirects=False,
+    )
+    assert cb_resp.status_code == 302
+    assert cb_resp.headers["location"] == "http://127.0.0.1:3000/"
+    assert exchange_redirect_uris == ["http://127.0.0.1:8000/auth/callback"]
+
+    # 2) Non-CORS Origin (https://evil.example) is NEVER honored
+    client_evil = TestClient(app)
+    evil_login = client_evil.get(
+        "/auth/login?mode=json",
+        headers={
+            "Host": "localhost:8000",
+            "Origin": "https://evil.example",
+        },
+    )
+    assert evil_login.status_code == 200
+    evil_data = evil_login.json()
+    evil_query = parse_qs(urlparse(evil_data["authorization_url"]).query)
+    assert evil_query["redirect_uri"] == ["http://localhost:8000/auth/callback"]
+
+    evil_cb = client_evil.get(
+        f"/auth/callback?exchange_code=loopback-code-2&state={evil_data['state']}",
+        headers={"Host": "localhost:8000"},
+        follow_redirects=False,
+    )
+    assert evil_cb.status_code == 302
+    assert evil_cb.headers["location"] == "http://localhost:3000/"
+    assert "evil.example" not in evil_cb.headers["location"]
+    assert exchange_redirect_uris == [
+        "http://127.0.0.1:8000/auth/callback",
+        "http://localhost:8000/auth/callback",
+    ]
