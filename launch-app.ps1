@@ -19,10 +19,10 @@ $RootEnv = Join-Path $RootDir ".env"
 $BackendEnv = Join-Path $BackendDir ".env"
 $BootstrapScript = Join-Path $RootDir "scripts\bootstrap-runtime.ps1"
 
-if (-not (Test-Path $LogDir)) {
+if (-not (Test-Path -LiteralPath $LogDir)) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 }
-if (-not (Test-Path $BootstrapScript)) {
+if (-not (Test-Path -LiteralPath $BootstrapScript -PathType Leaf)) {
     throw "Missing runtime bootstrap script: $BootstrapScript"
 }
 . $BootstrapScript
@@ -46,7 +46,7 @@ function Test-PortInUse([int]$Port) {
 function Test-BackendHealthy([int]$Port) {
     try {
         $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2 -ErrorAction Stop
-        return ($resp.status -eq "ok")
+        return ($resp.status -eq "ok" -and $resp.service -eq "colab-agent-ide-backend")
     } catch {
         return $false
     }
@@ -55,7 +55,23 @@ function Test-BackendHealthy([int]$Port) {
 function Test-FrontendHealthy([int]$Port) {
     try {
         $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/login" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
-        if ($resp.StatusCode -eq 200 -and ($resp.Content -match "ColabForge|Colab Agent")) {
+        if ($resp.StatusCode -eq 200 -and ($resp.Content -cmatch "ColabForge|Colab Agent")) {
+            return $true
+        }
+    } catch {
+    }
+    return $false
+}
+
+function Test-BackendAllowsOrigin([int]$Port, [string]$Origin) {
+    try {
+        $headers = @{
+            "Origin" = $Origin
+            "Access-Control-Request-Method" = "GET"
+        }
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health" -Method Options -Headers $headers -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        $allowOrigin = $resp.Headers["Access-Control-Allow-Origin"]
+        if ($allowOrigin -and (($allowOrigin -eq $Origin) -or ($allowOrigin -eq "*"))) {
             return $true
         }
     } catch {
@@ -75,7 +91,7 @@ function Find-AppBrowserExecutable {
         $candidates += (Join-Path $env:LOCALAPPDATA "Google\Chrome\Application\chrome.exe")
     }
     foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
     }
     return $null
 }
@@ -92,15 +108,30 @@ function Get-ListeningPortProcessInfo([int]$Port) {
         }
     }
     if (-not $owningPid) {
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
             $netstatLines = & netstat.exe -ano 2>$null
+            $fallbackPid = $null
             foreach ($line in $netstatLines) {
-                if ($line -match "^\s*TCP\s+\S+:$Port\s+\S+\s+LISTENING\s+(\d+)\s*$") {
-                    $owningPid = [int]$Matches[1]
-                    break
+                if ($line -match "^\s*\S+\s+\S+:$Port\s+(\S+)\s+\S+\s+(\d+)\s*$") {
+                    $foreignAddr = $Matches[1]
+                    $candidatePid = [int]$Matches[2]
+                    if ($foreignAddr -match '^(0\.0\.0\.0:0|\[::\]:0|\*:\*)$') {
+                        $owningPid = $candidatePid
+                        break
+                    }
+                    if (-not $fallbackPid) {
+                        $fallbackPid = $candidatePid
+                    }
                 }
             }
+            if (-not $owningPid -and $fallbackPid) {
+                $owningPid = $fallbackPid
+            }
         } catch {
+        } finally {
+            $ErrorActionPreference = $prevEAP
         }
     }
     $procName = "unknown"
@@ -146,143 +177,214 @@ function Get-AppProfileBrowserProcesses([string]$ProfileDir) {
     return $matched
 }
 
+function Test-HasVisibleAppProfileWindow([string]$ProfileDir) {
+    $wmiProcs = @(Get-AppProfileBrowserProcesses -ProfileDir $ProfileDir)
+    if ($wmiProcs.Count -eq 0) { return $false }
+    $pids = @()
+    foreach ($wp in $wmiProcs) {
+        if ($null -ne $wp.ProcessId) {
+            $pids += [int]$wp.ProcessId
+        }
+    }
+    if ($pids.Count -eq 0) { return $false }
+    $visible = @(Get-Process -Id $pids -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
+    return ($visible.Count -gt 0)
+}
+
+function Stop-ProcessTree([System.Diagnostics.Process]$ProcessObj) {
+    if ($null -eq $ProcessObj) { return }
+    try {
+        if ($ProcessObj.HasExited) { return }
+    } catch {
+        return
+    }
+    $taskkillExe = Join-Path $env:WINDIR "System32\taskkill.exe"
+    if (Test-Path -LiteralPath $taskkillExe -PathType Leaf) {
+        try {
+            Start-Process -FilePath $taskkillExe `
+                -ArgumentList @("/PID", "$($ProcessObj.Id)", "/T", "/F") `
+                -WindowStyle Hidden `
+                -Wait `
+                -ErrorAction SilentlyContinue | Out-Null
+        } catch {
+        }
+    }
+    try {
+        if (-not $ProcessObj.HasExited) {
+            Stop-Process -Id $ProcessObj.Id -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+    }
+}
+
 $StartedBackendProc = $null
 $StartedFrontendProc = $null
 
 try {
-    # 1. Ensure .env is created/migrated (live Auth Proxy URL by default)
-    Ensure-BackendEnv -RootDir $RootDir
-    Import-DotEnv $BackendEnv
-    Import-DotEnv $RootEnv
-    if (-not $env:AUTH_PROXY_URL -or $env:AUTH_PROXY_URL -eq "https://auth.colab-agent.workers.dev") {
-        $env:AUTH_PROXY_URL = "https://auth-proxy-steel.vercel.app"
-    }
-
     $BackendPort = 8000
     $WebPort = $null
 
-    foreach ($candidatePort in 3000..3010) {
-        if (Test-FrontendHealthy -Port $candidatePort) {
-            $WebPort = $candidatePort
-            break
+    $bootstrapMutex = New-Object System.Threading.Mutex($false, "Local\ColabForgeBootstrapLock")
+    $hasMutex = $false
+    try {
+        try {
+            $hasMutex = $bootstrapMutex.WaitOne([TimeSpan]::FromMinutes(10))
+        } catch [System.Threading.AbandonedMutexException] {
+            $hasMutex = $true
         }
-    }
+        if (-not $hasMutex) {
+            throw "Timed out waiting for another ColabForge launch to complete."
+        }
 
-    $BackendHealthy = Test-BackendHealthy -Port $BackendPort
-    if (-not $BackendHealthy -and (Test-PortInUse -Port $BackendPort)) {
-        $conflict = Get-ListeningPortProcessInfo -Port $BackendPort
-        throw "Port $BackendPort is already in use by '$($conflict.Name)' (PID $($conflict.Pid)). Close it and relaunch ColabForge."
-    }
-    $FrontendHealthy = ($null -ne $WebPort)
+        # 1. Ensure .env is created/migrated (live Auth Proxy URL by default)
+        Ensure-BackendEnv -RootDir $RootDir
+        Import-DotEnv $BackendEnv
+        Import-DotEnv $RootEnv
+        if (-not $env:AUTH_PROXY_URL -or $env:AUTH_PROXY_URL -eq "https://auth.colab-agent.workers.dev") {
+            $env:AUTH_PROXY_URL = "https://auth-proxy-steel.vercel.app"
+        }
 
-    # 2. Bootstrap Python/Node/.venv/node_modules automatically if either service needs launching
-    $Deps = $null
-    if (-not $BackendHealthy -or -not $FrontendHealthy) {
-        $Deps = Ensure-ProjectDependencies -RootDir $RootDir
-    }
+        foreach ($candidatePort in 3000..3010) {
+            if (Test-FrontendHealthy -Port $candidatePort) {
+                $WebPort = $candidatePort
+                break
+            }
+        }
 
-    # 3. Start backend silently if not already healthy
-    if (-not $BackendHealthy) {
-        if (Test-PortInUse -Port $BackendPort) {
+        $BackendHealthy = Test-BackendHealthy -Port $BackendPort
+        if (-not $BackendHealthy -and (Test-PortInUse -Port $BackendPort)) {
             $conflict = Get-ListeningPortProcessInfo -Port $BackendPort
             throw "Port $BackendPort is already in use by '$($conflict.Name)' (PID $($conflict.Pid)). Close it and relaunch ColabForge."
         }
+        $FrontendHealthy = ($null -ne $WebPort)
 
-        if ($null -eq $WebPort) {
-            foreach ($p in 3000..3010) {
-                if (-not (Test-PortInUse -Port $p)) {
-                    $WebPort = $p
+        # 2. Bootstrap Python/Node/.venv/node_modules automatically if either service needs launching
+        $Deps = $null
+        if (-not $BackendHealthy -or -not $FrontendHealthy) {
+            $Deps = Ensure-ProjectDependencies -RootDir $RootDir
+        }
+
+        # 3. Start backend silently if not already healthy
+        if (-not $BackendHealthy) {
+            if (Test-PortInUse -Port $BackendPort) {
+                $conflict = Get-ListeningPortProcessInfo -Port $BackendPort
+                throw "Port $BackendPort is already in use by '$($conflict.Name)' (PID $($conflict.Pid)). Close it and relaunch ColabForge."
+            }
+
+            if ($null -eq $WebPort) {
+                foreach ($p in 3000..3010) {
+                    if (-not (Test-PortInUse -Port $p)) {
+                        $WebPort = $p
+                        break
+                    }
+                }
+                if ($null -eq $WebPort) { throw "No free port found between 3000 and 3010." }
+            }
+
+            $env:LOCAL_AUTH_CALLBACK_URL = "http://127.0.0.1:$BackendPort/auth/callback"
+            $env:FRONTEND_ORIGIN = "http://127.0.0.1:$WebPort"
+            $requiredOrigins = @(
+                "http://127.0.0.1:$WebPort",
+                "http://localhost:$WebPort",
+                "tauri://localhost",
+                "http://tauri.localhost"
+            )
+            $originList = New-Object System.Collections.Generic.List[string]
+            if ($env:ALLOWED_ORIGINS) {
+                foreach ($item in ($env:ALLOWED_ORIGINS -split ",")) {
+                    $trimmed = $item.Trim()
+                    if ($trimmed -and ($originList -notcontains $trimmed)) {
+                        $originList.Add($trimmed)
+                    }
+                }
+            }
+            foreach ($reqOrigin in $requiredOrigins) {
+                if ($originList -notcontains $reqOrigin) {
+                    $originList.Add($reqOrigin)
+                }
+            }
+            $env:ALLOWED_ORIGINS = ($originList -join ",")
+
+            $StartedBackendProc = Start-Process -FilePath $Deps.VenvPython `
+                -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort") `
+                -WorkingDirectory $BackendDir `
+                -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $LogDir "backend.log") `
+                -RedirectStandardError (Join-Path $LogDir "backend.err.log") `
+                -PassThru
+
+            $backendReady = $false
+            for ($i = 0; $i -lt 40; $i++) {
+                if ($StartedBackendProc.HasExited) {
+                    throw "ColabForge backend failed to start. See .logs/backend.err.log."
+                }
+                if (Test-BackendHealthy -Port $BackendPort) {
+                    $backendReady = $true
                     break
                 }
+                Start-Sleep -Milliseconds 500
             }
-            if ($null -eq $WebPort) { throw "No free port found between 3000 and 3010." }
+            if (-not $backendReady) {
+                throw "Timed out waiting for ColabForge backend health check."
+            }
         }
 
-        $env:LOCAL_AUTH_CALLBACK_URL = "http://127.0.0.1:$BackendPort/auth/callback"
-        $env:FRONTEND_ORIGIN = "http://127.0.0.1:$WebPort"
-        $requiredOrigins = @(
-            "http://127.0.0.1:$WebPort",
-            "http://localhost:$WebPort",
-            "tauri://localhost",
-            "http://tauri.localhost"
-        )
-        $originList = New-Object System.Collections.Generic.List[string]
-        if ($env:ALLOWED_ORIGINS) {
-            foreach ($item in ($env:ALLOWED_ORIGINS -split ",")) {
-                $trimmed = $item.Trim()
-                if ($trimmed -and ($originList -notcontains $trimmed)) {
-                    $originList.Add($trimmed)
+        # 4. Start Next.js frontend silently if not already serving ColabForge
+        if (-not $FrontendHealthy) {
+            if ($null -eq $WebPort) {
+                foreach ($p in 3000..3010) {
+                    if (-not (Test-PortInUse -Port $p)) {
+                        $WebPort = $p
+                        break
+                    }
+                }
+                if ($null -eq $WebPort) { throw "No free port found between 3000 and 3010." }
+            }
+
+            if ($BackendHealthy -and ($WebPort -ne 3000)) {
+                $targetOrigin = "http://127.0.0.1:$WebPort"
+                $corsAllowed = Test-BackendAllowsOrigin -Port $BackendPort -Origin $targetOrigin
+                if (-not $corsAllowed) {
+                    $warnMsg = "WARNING: Reusing already-running backend on port $BackendPort while starting frontend on port $WebPort. Backend CORS is not configured for $targetOrigin; API requests from the UI may fail unless backend is restarted or ALLOWED_ORIGINS includes $targetOrigin."
+                    Write-Warning $warnMsg
+                    try {
+                        [System.IO.File]::AppendAllText((Join-Path $LogDir "launcher-warning.log"), "$warnMsg`r`n", [System.Text.UTF8Encoding]::new($false))
+                    } catch {
+                    }
                 }
             }
-        }
-        foreach ($reqOrigin in $requiredOrigins) {
-            if ($originList -notcontains $reqOrigin) {
-                $originList.Add($reqOrigin)
-            }
-        }
-        $env:ALLOWED_ORIGINS = ($originList -join ",")
 
-        $StartedBackendProc = Start-Process -FilePath $Deps.VenvPython `
-            -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort") `
-            -WorkingDirectory $BackendDir `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput (Join-Path $LogDir "backend.log") `
-            -RedirectStandardError (Join-Path $LogDir "backend.err.log") `
-            -PassThru
+            $env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:$BackendPort"
+            $env:NEXT_PUBLIC_WS_URL = "ws://127.0.0.1:$BackendPort/ws/agent"
+            $NextBin = Join-Path $WebDir "node_modules\.bin\next.cmd"
+            $StartedFrontendProc = Start-Process -FilePath $NextBin `
+                -ArgumentList @("dev", "--hostname", "127.0.0.1", "--port", "$WebPort") `
+                -WorkingDirectory $WebDir `
+                -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $LogDir "frontend.log") `
+                -RedirectStandardError (Join-Path $LogDir "frontend.err.log") `
+                -PassThru
 
-        $backendReady = $false
-        for ($i = 0; $i -lt 40; $i++) {
-            if ($StartedBackendProc.HasExited) {
-                throw "ColabForge backend failed to start. See .logs/backend.err.log."
-            }
-            if (Test-BackendHealthy -Port $BackendPort) {
-                $backendReady = $true
-                break
-            }
-            Start-Sleep -Milliseconds 500
-        }
-        if (-not $backendReady) {
-            throw "Timed out waiting for ColabForge backend health check."
-        }
-    }
-
-    # 4. Start Next.js frontend silently if not already serving ColabForge
-    if (-not $FrontendHealthy) {
-        if ($null -eq $WebPort) {
-            foreach ($p in 3000..3010) {
-                if (-not (Test-PortInUse -Port $p)) {
-                    $WebPort = $p
+            $webReady = $false
+            for ($i = 0; $i -lt 240; $i++) {
+                if ($StartedFrontendProc.HasExited) {
+                    throw "ColabForge UI failed to start. See .logs/frontend.err.log."
+                }
+                if (Test-FrontendHealthy -Port $WebPort) {
+                    $webReady = $true
                     break
                 }
+                Start-Sleep -Milliseconds 500
             }
-            if ($null -eq $WebPort) { throw "No free port found between 3000 and 3010." }
-        }
-
-        $env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:$BackendPort"
-        $env:NEXT_PUBLIC_WS_URL = "ws://127.0.0.1:$BackendPort/ws/agent"
-        $NextBin = Join-Path $WebDir "node_modules\.bin\next.cmd"
-        $StartedFrontendProc = Start-Process -FilePath $NextBin `
-            -ArgumentList @("dev", "--hostname", "127.0.0.1", "--port", "$WebPort") `
-            -WorkingDirectory $WebDir `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput (Join-Path $LogDir "frontend.log") `
-            -RedirectStandardError (Join-Path $LogDir "frontend.err.log") `
-            -PassThru
-
-        $webReady = $false
-        for ($i = 0; $i -lt 240; $i++) {
-            if ($StartedFrontendProc.HasExited) {
-                throw "ColabForge UI failed to start. See .logs/frontend.err.log."
+            if (-not $webReady) {
+                throw "Timed out waiting for ColabForge UI on port $WebPort."
             }
-            if (Test-FrontendHealthy -Port $WebPort) {
-                $webReady = $true
-                break
-            }
-            Start-Sleep -Milliseconds 500
         }
-        if (-not $webReady) {
-            throw "Timed out waiting for ColabForge UI on port $WebPort."
+    } finally {
+        if ($hasMutex) {
+            try { $bootstrapMutex.ReleaseMutex() } catch { }
         }
+        $bootstrapMutex.Dispose()
     }
 
     # 5. Open dedicated frameless app window (zero browser tabs/address bar)
@@ -290,30 +392,66 @@ try {
     $BrowserExe = Find-AppBrowserExecutable
     if ($BrowserExe) {
         $ProfileDir = Join-Path $env:LOCALAPPDATA "ColabForge\AppProfile"
-        if (-not (Test-Path $ProfileDir)) {
+        if (-not (Test-Path -LiteralPath $ProfileDir)) {
             New-Item -ItemType Directory -Path $ProfileDir -Force | Out-Null
         }
         $AppProc = Start-Process -FilePath $BrowserExe `
             -ArgumentList @(
                 "--app=$AppUrl",
-                "--user-data-dir=$ProfileDir",
+                "--user-data-dir=`"$ProfileDir`"",
                 "--window-size=1440,920",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-features=msEdgeSidebarV2"
             ) `
             -PassThru
-        for ($i = 0; $i -lt 16; $i++) {
-            if (@(Get-AppProfileBrowserProcesses -ProfileDir $ProfileDir).Count -gt 0) {
+        for ($i = 0; $i -lt 20; $i++) {
+            if (Test-HasVisibleAppProfileWindow -ProfileDir $ProfileDir) {
                 break
             }
             Start-Sleep -Milliseconds 500
         }
-        while (($null -ne $AppProc -and -not $AppProc.HasExited) -or (@(Get-AppProfileBrowserProcesses -ProfileDir $ProfileDir).Count -gt 0)) {
+        while (($null -ne $AppProc -and -not $AppProc.HasExited) -or (Test-HasVisibleAppProfileWindow -ProfileDir $ProfileDir)) {
             Start-Sleep -Seconds 2
         }
     } else {
         Start-Process $AppUrl
+        if ($null -ne $StartedBackendProc -or $null -ne $StartedFrontendProc) {
+            $hasConsoleWindow = $false
+            try {
+                $currentProc = Get-Process -Id $PID -ErrorAction SilentlyContinue
+                if ($null -ne $currentProc -and $currentProc.MainWindowHandle -ne [IntPtr]::Zero) {
+                    $hasConsoleWindow = $true
+                }
+            } catch {
+            }
+            if ($hasConsoleWindow) {
+                Write-Host "[ColabForge] Running at $AppUrl in your default browser." -ForegroundColor Cyan
+                Write-Host "[ColabForge] Keep this window open; press Ctrl+C to stop ColabForge servers." -ForegroundColor Gray
+                while ($true) {
+                    $backendAlive = ($null -ne $StartedBackendProc -and -not $StartedBackendProc.HasExited)
+                    $frontendAlive = ($null -ne $StartedFrontendProc -and -not $StartedFrontendProc.HasExited)
+                    if (-not $backendAlive -and -not $frontendAlive) {
+                        break
+                    }
+                    Start-Sleep -Seconds 2
+                }
+            } else {
+                try {
+                    $wshInfo = New-Object -ComObject WScript.Shell
+                    [void]$wshInfo.Popup("ColabForge is running in your default browser at $AppUrl.`r`n`r`nClick OK when you want to stop the ColabForge background servers.", 0, "ColabForge", 64)
+                } catch {
+                    while ($true) {
+                        $backendAlive = ($null -ne $StartedBackendProc -and -not $StartedBackendProc.HasExited)
+                        $frontendAlive = ($null -ne $StartedFrontendProc -and -not $StartedFrontendProc.HasExited)
+                        if (-not $backendAlive -and -not $frontendAlive) {
+                            break
+                        }
+                        Start-Sleep -Seconds 2
+                    }
+                }
+            }
+        }
     }
 } catch {
     $errText = "$($_.Exception.Message)`r`n$($_.ScriptStackTrace)"
@@ -329,11 +467,6 @@ try {
     throw
 } finally {
     foreach ($proc in @($StartedFrontendProc, $StartedBackendProc)) {
-        if ($null -ne $proc -and -not $proc.HasExited) {
-            try {
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            } catch {
-            }
-        }
+        Stop-ProcessTree -ProcessObj $proc
     }
 }

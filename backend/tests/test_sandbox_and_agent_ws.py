@@ -379,3 +379,132 @@ def test_websocket_rejects_sid_query_and_unauthenticated_connections() -> None:
         reply = ws.receive_json()
         assert reply["type"] == "runtime_metrics"
         assert reply["remaining_seconds"] == 1800
+
+        # Malformed JSON frame emits recoverable WsErrorEvent instead of crashing WS loop
+        ws.send_text("{not-valid-json")
+        err_reply = ws.receive_json()
+        assert err_reply["type"] == "error"
+        assert err_reply["code"] == "invalid_ws_payload"
+        assert err_reply["recoverable"] is True
+
+        # Revoking session causes next frame to close WS with 4401
+        store.delete_session(session.session_id)
+        ws.send_json({"type": "heartbeat", "source": "user"})
+        with pytest.raises(WebSocketDisconnect) as expired_exc:
+            ws.receive_json()
+        assert expired_exc.value.code == 4401
+
+
+@pytest.mark.asyncio
+async def test_ws_manager_close_session_connections_and_agent_edge_cases() -> None:
+    # 1) ThinkingStreamParser: non-thinking mode preserves <think> literal, reasoning guard works
+    parser_off = ThinkingStreamParser()
+    assert parser_off.in_thinking is False
+    parser_in = ThinkingStreamParser()
+    t1 = parser_in.feed("<think>abc")
+    assert parser_in.in_thinking is True
+    t2 = parser_in.feed_reasoning_field("more")
+    assert [t.kind for t in t2] == ["thinking_chunk"]
+    assert t1[0].kind == "thinking_start"
+
+    # 2) Relay fallback on ConnectError + error guarantees final AssistantMessageEvent(done=True)
+    settings = Settings(
+        llama_server_base_url="http://127.0.0.1:19999",
+        max_autonomous_turns=5,
+        cell_execution_timeout_seconds=10,
+    )
+
+    def mcp_relay_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://colaboratory.googleapis.com/mcp":
+            body = json.loads(request.content.decode("utf-8"))
+            if body["params"]["name"] == "execute_code":
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "stdout": json.dumps(
+                                {
+                                    "ok": True,
+                                    "data": {
+                                        "choices": [
+                                            {
+                                                "message": {
+                                                    "content": "<think>literal tag</think> Relayed OK",
+                                                }
+                                            }
+                                        ]
+                                    },
+                                }
+                            ),
+                            "stderr": "",
+                            "exit_code": 0,
+                        },
+                    },
+                )
+        return httpx.Response(404)
+
+    def connect_error_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused")
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(mcp_relay_handler)),
+    )
+    engine = AgentEngine(
+        settings=settings,
+        colab_bridge=bridge,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(connect_error_handler)),
+    )
+    session = SessionData(
+        session_id="sid-relay",
+        user=UserProfile(id="u-r", email="r@example.com", name="Relay"),
+        access_token="tok",
+        runtime_session_id="rt-relay",
+        runtime_state="running",
+    )
+    emitted: list[BaseModel] = []
+
+    async def emit(ev: BaseModel) -> None:
+        emitted.append(ev)
+
+    async def approve(req: ToolApprovalRequestEvent) -> ToolApprovalResponseEvent:
+        return ToolApprovalResponseEvent(request_id=req.request_id, approved=True)
+
+    await engine.run_prompt(
+        session=session,
+        prompt_event=UserPromptEvent(
+            prompt="Hello",
+            model_id="qwen2.5-coder-7b-q4_k_m",
+            thinking_mode=False,
+            autonomy_mode="autonomous",
+        ),
+        emit=emit,
+        request_approval=approve,
+    )
+    final_msg = emitted[-1]
+    assert getattr(final_msg, "type", "") == "assistant_message"
+    assert getattr(final_msg, "done", False) is True
+    assert "<think>literal tag</think>" in (getattr(final_msg, "full_text", "") or "")
+
+    # 3) close_session_connections cancels pending approvals and closes active sockets
+    manager = WebSocketManager()
+    fut = manager.create_approval_future("sid-close", "apr-1")
+
+    class DummyWs:
+        def __init__(self) -> None:
+            self.closed_code: int | None = None
+
+        async def accept(self) -> None:
+            return None
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            self.closed_code = code
+
+    dummy = DummyWs()
+    await manager.connect("sid-close", dummy)  # type: ignore[arg-type]
+    closed_count = await manager.close_session_connections("sid-close", code=4401, reason="Revoked")
+    assert closed_count == 1
+    assert dummy.closed_code == 4401
+    assert fut.cancelled() is True

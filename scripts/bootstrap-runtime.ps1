@@ -3,6 +3,19 @@
 $script:DEFAULT_AUTH_PROXY_URL = "https://auth-proxy-steel.vercel.app"
 $script:LEGACY_AUTH_PROXY_URL = "https://auth.colab-agent.workers.dev"
 
+function Invoke-NativeSilent([string]$ExePath, [string[]]$ArgList) {
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $ExePath @ArgList 2>$null | Out-Null
+        return $LASTEXITCODE
+    } catch {
+        return 1
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+}
+
 function New-UrlSafeRandomSecret([int]$ByteLength = 36) {
     $bytes = New-Object byte[] $ByteLength
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -14,28 +27,37 @@ function New-UrlSafeRandomSecret([int]$ByteLength = 36) {
     return [Convert]::ToBase64String($bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=')
 }
 
+function Update-EnvContentSecretsAndProxy(
+    [string]$Content,
+    [string]$SessionSecret,
+    [string]$WatchdogSecret
+) {
+    $updated = [regex]::Replace(
+        $Content,
+        '(?m)^SESSION_SECRET_KEY=(?:["'']?)replace-with-[^\r\n]*(\r?)$',
+        "SESSION_SECRET_KEY=$SessionSecret`$1"
+    )
+    $updated = [regex]::Replace(
+        $updated,
+        '(?m)^WATCHDOG_SHARED_SECRET=(?:["'']?)replace-with-[^\r\n]*(\r?)$',
+        "WATCHDOG_SHARED_SECRET=$WatchdogSecret`$1"
+    )
+    $updated = [regex]::Replace(
+        $updated,
+        '(?m)^AUTH_PROXY_URL=(?:["'']?)https://auth\.colab-agent\.workers\.dev/?(?:["'']?)[ \t]*(\r?)$',
+        "AUTH_PROXY_URL=$script:DEFAULT_AUTH_PROXY_URL`$1"
+    )
+    return $updated
+}
+
 function Initialize-EnvSecrets(
     [string]$TargetEnvPath,
     [string]$TemplatePath,
     [string]$SessionSecret,
     [string]$WatchdogSecret
 ) {
-    $content = Get-Content -Path $TemplatePath -Raw -Encoding UTF8
-    $content = [regex]::Replace(
-        $content,
-        '(?m)^SESSION_SECRET_KEY=replace-with-.*$',
-        "SESSION_SECRET_KEY=$SessionSecret"
-    )
-    $content = [regex]::Replace(
-        $content,
-        '(?m)^WATCHDOG_SHARED_SECRET=replace-with-.*$',
-        "WATCHDOG_SHARED_SECRET=$WatchdogSecret"
-    )
-    $content = [regex]::Replace(
-        $content,
-        '(?m)^AUTH_PROXY_URL=https://auth\.colab-agent\.workers\.dev/?\s*$',
-        "AUTH_PROXY_URL=$script:DEFAULT_AUTH_PROXY_URL`r`n"
-    )
+    $content = Get-Content -LiteralPath $TemplatePath -Raw -Encoding UTF8
+    $content = Update-EnvContentSecretsAndProxy -Content $content -SessionSecret $SessionSecret -WatchdogSecret $WatchdogSecret
     [System.IO.File]::WriteAllText($TargetEnvPath, $content, [System.Text.UTF8Encoding]::new($false))
 }
 
@@ -48,46 +70,46 @@ function Ensure-BackendEnv([string]$RootDir) {
     $SessionSecret = New-UrlSafeRandomSecret -ByteLength 36
     $WatchdogSecret = New-UrlSafeRandomSecret -ByteLength 36
 
-    if (-not (Test-Path $BackendEnv)) {
-        if (Test-Path $RootEnv) {
-            Copy-Item -Path $RootEnv -Destination $BackendEnv -Force
-        } elseif (Test-Path $BackendEnvExample) {
+    if (-not (Test-Path -LiteralPath $BackendEnv -PathType Leaf)) {
+        if (Test-Path -LiteralPath $RootEnv -PathType Leaf) {
+            Copy-Item -LiteralPath $RootEnv -Destination $BackendEnv -Force
+        } elseif (Test-Path -LiteralPath $BackendEnvExample -PathType Leaf) {
             Initialize-EnvSecrets -TargetEnvPath $BackendEnv -TemplatePath $BackendEnvExample `
                 -SessionSecret $SessionSecret -WatchdogSecret $WatchdogSecret
-        } elseif (Test-Path $RootEnvExample) {
+        } elseif (Test-Path -LiteralPath $RootEnvExample -PathType Leaf) {
             Initialize-EnvSecrets -TargetEnvPath $BackendEnv -TemplatePath $RootEnvExample `
                 -SessionSecret $SessionSecret -WatchdogSecret $WatchdogSecret
         }
     }
 
-    if (Test-Path $BackendEnv) {
-        $raw = [System.IO.File]::ReadAllText($BackendEnv, [System.Text.Encoding]::UTF8)
-        $migrated = [regex]::Replace(
-            $raw,
-            '(?m)^AUTH_PROXY_URL=https://auth\.colab-agent\.workers\.dev/?\s*$',
-            "AUTH_PROXY_URL=$script:DEFAULT_AUTH_PROXY_URL`r`n"
-        )
-        if ($migrated -ne $raw) {
-            [System.IO.File]::WriteAllText($BackendEnv, $migrated, [System.Text.UTF8Encoding]::new($false))
+    foreach ($envPath in @($BackendEnv, $RootEnv)) {
+        if (Test-Path -LiteralPath $envPath -PathType Leaf) {
+            $raw = [System.IO.File]::ReadAllText($envPath, [System.Text.Encoding]::UTF8)
+            $migrated = Update-EnvContentSecretsAndProxy -Content $raw -SessionSecret $SessionSecret -WatchdogSecret $WatchdogSecret
+            if ($migrated -ne $raw) {
+                [System.IO.File]::WriteAllText($envPath, $migrated, [System.Text.UTF8Encoding]::new($false))
+            }
         }
     }
 }
 
 function Import-DotEnv([string]$FilePath) {
-    if (-not (Test-Path $FilePath)) { return }
-    foreach ($line in Get-Content -Path $FilePath -Encoding UTF8) {
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return }
+    foreach ($line in (Get-Content -LiteralPath $FilePath -Encoding UTF8)) {
         $trimmed = $line.Trim()
         if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
         $idx = $trimmed.IndexOf("=")
         if ($idx -lt 1) { continue }
         $key = $trimmed.Substring(0, $idx).Trim()
+        if ($key -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
         $val = $trimmed.Substring($idx + 1).Trim()
-        if (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'"))) {
-            if ($val.Length -ge 2) {
-                $val = $val.Substring(1, $val.Length - 2)
-            }
+        if (($val.Length -ge 2) -and (
+            ($val.StartsWith('"') -and $val.EndsWith('"') -and ($val.IndexOf('"', 1) -eq ($val.Length - 1))) -or
+            ($val.StartsWith("'") -and $val.EndsWith("'") -and ($val.IndexOf("'", 1) -eq ($val.Length - 1)))
+        )) {
+            $val = $val.Substring(1, $val.Length - 2)
         }
-        if ($key -and -not [Environment]::GetEnvironmentVariable($key, "Process")) {
+        if (-not [Environment]::GetEnvironmentVariable($key, "Process")) {
             [Environment]::SetEnvironmentVariable($key, $val, "Process")
         }
     }
@@ -140,12 +162,8 @@ function Test-ValidPythonExe([string]$ExePath) {
     if ([string]::IsNullOrWhiteSpace($ExePath)) { return $false }
     if ($ExePath -like "*\WindowsApps\*") { return $false }
     if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $false }
-    try {
-        & $ExePath -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null | Out-Null
-        return ($LASTEXITCODE -eq 0)
-    } catch {
-        return $false
-    }
+    $code = Invoke-NativeSilent -ExePath $ExePath -ArgList @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)")
+    return ($code -eq 0)
 }
 
 function Find-RealPython([string]$RootDir) {
@@ -157,27 +175,30 @@ function Find-RealPython([string]$RootDir) {
     $searchRoots += "C:\Program Files"
     $searchRoots += "C:\"
 
-    # 1) Python 3.12 across standard roots
+    # 1) Python 3.12 across standard roots (x64 and arm64)
     foreach ($baseRoot in $searchRoots) {
         if ($baseRoot -and (Test-Path -LiteralPath $baseRoot)) {
             $candidates.Add((Join-Path $baseRoot "Python312\python.exe"))
+            $candidates.Add((Join-Path $baseRoot "Python312-arm64\python.exe"))
         }
     }
 
-    # 2) Python 3.11 across standard roots
+    # 2) Python 3.11 across standard roots (x64 and arm64)
     foreach ($baseRoot in $searchRoots) {
         if ($baseRoot -and (Test-Path -LiteralPath $baseRoot)) {
             $candidates.Add((Join-Path $baseRoot "Python311\python.exe"))
+            $candidates.Add((Join-Path $baseRoot "Python311-arm64\python.exe"))
         }
     }
 
     # 3) Any other Python3* (>= 3.11), sorted descending
+    $knownNames = @("Python312", "Python312-arm64", "Python311", "Python311-arm64")
     foreach ($baseRoot in $searchRoots) {
         if ($baseRoot -and (Test-Path -LiteralPath $baseRoot)) {
-            $dirs = Get-ChildItem -Path $baseRoot -Directory -Filter "Python3*" -ErrorAction SilentlyContinue |
+            $dirs = Get-ChildItem -LiteralPath $baseRoot -Directory -Filter "Python3*" -ErrorAction SilentlyContinue |
                 Sort-Object Name -Descending
             foreach ($d in $dirs) {
-                if ($d.Name -ne "Python312" -and $d.Name -ne "Python311") {
+                if ($knownNames -notcontains $d.Name) {
                     $candidates.Add((Join-Path $d.FullName "python.exe"))
                 }
             }
@@ -188,10 +209,16 @@ function Find-RealPython([string]$RootDir) {
     $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
     if ($pyLauncher) {
         foreach ($pyArg in @("-3.12", "-3")) {
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             try {
                 $resolved = (& $pyLauncher.Source $pyArg -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
-                if ($resolved) { $candidates.Add($resolved.Trim()) }
+                if ($LASTEXITCODE -eq 0 -and $resolved) {
+                    $candidates.Add($resolved.Trim())
+                }
             } catch {
+            } finally {
+                $ErrorActionPreference = $prevEAP
             }
         }
     }
@@ -227,27 +254,41 @@ function Ensure-Python([string]$RootDir, [switch]$VerboseProgress) {
         Write-Host "[ColabForge] Python 3.11+ not found. Downloading and installing Python 3.12.8 ($arch, no admin required)..." -ForegroundColor Yellow
     }
 
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $installerFile = "python-3.12.8-$arch.exe"
     $installerUrl = "https://www.python.org/ftp/python/3.12.8/$installerFile"
-    $installerPath = Join-Path $env:TEMP "colabforge-$installerFile"
+    $tempDir = Join-Path $env:TEMP ("colabforge-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
-    Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath -UseBasicParsing
-    $proc = Start-Process -FilePath $installerPath `
-        -ArgumentList @("/quiet", "InstallAllUsers=0", "PrependPath=1", "Include_test=0", "Include_pip=1") `
-        -Wait `
-        -PassThru
+    try {
+        $installerPath = Join-Path $tempDir $installerFile
+        Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath -UseBasicParsing
 
-    Remove-Item -Path $installerPath -Force -ErrorAction SilentlyContinue
+        $sig = Get-AuthenticodeSignature -LiteralPath $installerPath
+        if ($null -eq $sig -or $sig.Status -ne "Valid" -or $null -eq $sig.SignerCertificate -or ($sig.SignerCertificate.Subject.IndexOf("Python Software Foundation", [System.StringComparison]::OrdinalIgnoreCase) -lt 0)) {
+            throw "Authenticode signature verification failed for Python installer ($installerFile)."
+        }
 
-    if ($proc.ExitCode -ne 0) {
-        throw "Automatic Python 3.12 installation failed (exit code $($proc.ExitCode)). Please install Python 3.12 from python.org."
+        $proc = Start-Process -FilePath $installerPath `
+            -ArgumentList @("/quiet", "InstallAllUsers=0", "PrependPath=1", "Include_test=0", "Include_pip=1") `
+            -Wait `
+            -PassThru
+
+        if ($proc.ExitCode -ne 0) {
+            throw "Automatic Python 3.12 installation failed (exit code $($proc.ExitCode)). Please install Python 3.12 from python.org."
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tempDir) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
-    $py312Dir = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312"
-    $py312Scripts = Join-Path $py312Dir "Scripts"
-    if (Test-Path $py312Dir) {
-        $env:PATH = "$py312Dir;$py312Scripts;$env:PATH"
+    foreach ($pyFolder in @("Python312", "Python312-arm64")) {
+        $pyDir = Join-Path $env:LOCALAPPDATA "Programs\Python\$pyFolder"
+        $pyScripts = Join-Path $pyDir "Scripts"
+        if (Test-Path -LiteralPath $pyDir) {
+            $env:PATH = "$pyDir;$pyScripts;$env:PATH"
+        }
     }
 
     $installed = Find-RealPython -RootDir $RootDir
@@ -257,23 +298,57 @@ function Ensure-Python([string]$RootDir, [switch]$VerboseProgress) {
     return $installed
 }
 
-function Find-RealNode {
-    $candidates = @(
-        (Join-Path $env:LOCALAPPDATA "Programs\nodejs\npm.cmd"),
-        "C:\Program Files\nodejs\npm.cmd"
-    )
-    $cmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
-    if ($cmd -and $cmd.Source) {
-        $candidates = @($cmd.Source) + $candidates
+function Test-ValidNodeDirectory([string]$DirPath) {
+    if ([string]::IsNullOrWhiteSpace($DirPath)) { return $false }
+    $npmPath = Join-Path $DirPath "npm.cmd"
+    $nodePath = Join-Path $DirPath "node.exe"
+    if (-not (Test-Path -LiteralPath $npmPath -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $nodePath -PathType Leaf)) { return $false }
+
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $verRaw = (& $nodePath -v 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($verRaw)) {
+            return $false
+        }
+        $verTrim = $verRaw.Trim()
+        if ($verTrim -cmatch '^v(\d+)\.(\d+)\.(\d+)') {
+            $major = [int]$Matches[1]
+            $minor = [int]$Matches[2]
+            if ($major -gt 18) { return $true }
+            if ($major -eq 18 -and $minor -ge 18) { return $true }
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEAP
     }
+}
+
+function Find-RealNode {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($cmd in @(Get-Command npm.cmd -All -ErrorAction SilentlyContinue)) {
+        if ($cmd -and $cmd.Source) {
+            $candidates.Add($cmd.Source)
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $candidates.Add((Join-Path $env:LOCALAPPDATA "Programs\nodejs\npm.cmd"))
+    }
+    $candidates.Add("C:\Program Files\nodejs\npm.cmd")
 
     foreach ($cand in $candidates) {
-        if ($cand -and (Test-Path $cand)) {
+        if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
             $dir = Split-Path -Parent $cand
-            if ($env:PATH -notlike "*$dir*") {
-                $env:PATH = "$dir;$env:PATH"
+            if (Test-ValidNodeDirectory -DirPath $dir) {
+                $pathEntries = $env:PATH -split ';'
+                if ($pathEntries -notcontains $dir) {
+                    $env:PATH = "$dir;$env:PATH"
+                }
+                return $cand
             }
-            return $cand
         }
     }
     return $null
@@ -287,46 +362,77 @@ function Ensure-Node([switch]$VerboseProgress) {
     $nodeArch = if ($arch -eq "arm64") { "win-arm64" } else { "win-x64" }
 
     if ($VerboseProgress) {
-        Write-Host "[ColabForge] Node.js not found. Downloading portable Node.js 22 LTS ($nodeArch, no admin required)..." -ForegroundColor Yellow
+        Write-Host "[ColabForge] Node.js 18.18+ not found. Downloading portable Node.js 22 LTS ($nodeArch, no admin required)..." -ForegroundColor Yellow
     }
 
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $nodeVersion = "v22.14.0"
     try {
         $index = Invoke-RestMethod -Uri "https://nodejs.org/dist/index.json" -TimeoutSec 15 -ErrorAction Stop
-        $lts = $index | Where-Object { $_.version -like "v22.*" -and $_.lts } | Select-Object -First 1
-        if ($lts -and $lts.version) {
+        $lts = $index | Where-Object { ($_.version -cmatch '^v22\.\d+\.\d+$') -and $_.lts } | Select-Object -First 1
+        if ($lts -and $lts.version -and ($lts.version -cmatch '^v22\.\d+\.\d+$')) {
             $nodeVersion = $lts.version
         }
     } catch {
     }
 
-    $zipUrl = "https://nodejs.org/dist/$nodeVersion/node-$nodeVersion-$nodeArch.zip"
-    $zipPath = Join-Path $env:TEMP "colabforge-node-$nodeVersion.zip"
-    $extractStage = Join-Path $env:TEMP "colabforge-node-stage"
+    if ($nodeVersion -cnotmatch '^v22\.\d+\.\d+$') {
+        throw "Invalid Node.js version string: $nodeVersion"
+    }
+
+    $zipFileName = "node-$nodeVersion-$nodeArch.zip"
+    $zipUrl = "https://nodejs.org/dist/$nodeVersion/$zipFileName"
+    $shaUrl = "https://nodejs.org/dist/$nodeVersion/SHASUMS256.txt"
     $targetDir = Join-Path $env:LOCALAPPDATA "Programs\nodejs"
+    $tempDir = Join-Path $env:TEMP ("colabforge-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
-    if (Test-Path $extractStage) { Remove-Item -Recurse -Force $extractStage -ErrorAction SilentlyContinue }
-    Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
-    Expand-Archive -Path $zipPath -DestinationPath $extractStage -Force
-    Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+    try {
+        $zipPath = Join-Path $tempDir $zipFileName
+        $shaPath = Join-Path $tempDir "SHASUMS256.txt"
+        $extractStage = Join-Path $tempDir "stage"
 
-    $innerDir = Get-ChildItem -Path $extractStage -Directory | Select-Object -First 1
-    if (-not $innerDir) {
-        throw "Extracted Node.js archive was empty."
+        Invoke-WebRequest -Uri $shaUrl -OutFile $shaPath -UseBasicParsing
+        $expectedHash = $null
+        $shaPattern = "^\s*([0-9a-fA-F]{64})\s+\*?" + [regex]::Escape($zipFileName) + "\s*$"
+        foreach ($line in (Get-Content -LiteralPath $shaPath -Encoding ASCII)) {
+            if ($line -cmatch $shaPattern) {
+                $expectedHash = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+        if (-not $expectedHash) {
+            throw "Could not find SHA-256 checksum for $zipFileName in SHASUMS256.txt."
+        }
+
+        Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+        $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $expectedHash) {
+            throw "SHA-256 verification failed for $zipFileName (expected $expectedHash, got $actualHash)."
+        }
+
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractStage -Force
+        $innerDir = Get-ChildItem -LiteralPath $extractStage -Directory | Select-Object -First 1
+        if (-not $innerDir) {
+            throw "Extracted Node.js archive was empty."
+        }
+
+        if (Test-Path -LiteralPath $targetDir) {
+            Remove-Item -LiteralPath $targetDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+        Get-ChildItem -LiteralPath $innerDir.FullName -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $targetDir -Recurse -Force
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tempDir) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
-
-    if (Test-Path $targetDir) { Remove-Item -Recurse -Force $targetDir -ErrorAction SilentlyContinue }
-    $parentDir = Split-Path -Parent $targetDir
-    if (-not (Test-Path $parentDir)) {
-        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
-    }
-    Move-Item -Path $innerDir.FullName -Destination $targetDir -Force
-    Remove-Item -Recurse -Force $extractStage -ErrorAction SilentlyContinue
 
     $npmPath = Join-Path $targetDir "npm.cmd"
-    if (-not (Test-Path $npmPath)) {
-        throw "Portable Node.js installation failed: npm.cmd not found in $targetDir."
+    if (-not (Test-ValidNodeDirectory -DirPath $targetDir)) {
+        throw "Portable Node.js installation failed: valid node.exe/npm.cmd not found in $targetDir."
     }
     $env:PATH = "$targetDir;$env:PATH"
     return $npmPath
@@ -346,15 +452,18 @@ function Ensure-ProjectDependencies([string]$RootDir, [switch]$VerboseProgress) 
             Write-Host "[ColabForge] Creating Python virtual environment (.venv)..." -ForegroundColor Cyan
         }
         & $PythonExe -m venv $VenvDir
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPython)) {
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
             throw "Failed to create Python virtual environment at $VenvDir."
         }
     }
 
     $ReqRuntimePath = Join-Path $BackendDir "requirements-runtime.txt"
-    $ReqPath = if (Test-Path $ReqRuntimePath) { $ReqRuntimePath } else { Join-Path $BackendDir "requirements.txt" }
-    & $VenvPython -c "import fastapi, uvicorn, cryptography, httpx, pydantic_settings" 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    $ReqPath = if (Test-Path -LiteralPath $ReqRuntimePath -PathType Leaf) { $ReqRuntimePath } else { Join-Path $BackendDir "requirements.txt" }
+    $importCheckCode = Invoke-NativeSilent -ExePath $VenvPython -ArgList @(
+        "-c",
+        "import fastapi, uvicorn, pydantic, pydantic_settings, httpx, itsdangerous, cryptography, dotenv, websockets"
+    )
+    if ($importCheckCode -ne 0) {
         if ($VerboseProgress) {
             Write-Host "[ColabForge] Installing Python backend packages (first run may take 1-2 minutes)..." -ForegroundColor Cyan
         }
@@ -366,11 +475,11 @@ function Ensure-ProjectDependencies([string]$RootDir, [switch]$VerboseProgress) 
 
     $WebDir = Join-Path $RootDir "apps\web"
     $NextBin = Join-Path $WebDir "node_modules\.bin\next.cmd"
-    if (-not (Test-Path $NextBin)) {
+    if (-not (Test-Path -LiteralPath $NextBin -PathType Leaf)) {
         if ($VerboseProgress) {
             Write-Host "[ColabForge] Installing Node.js UI packages (first run may take 1-2 minutes)..." -ForegroundColor Cyan
         }
-        Push-Location $WebDir
+        Push-Location -LiteralPath $WebDir
         try {
             & $NpmCmd install --no-audit --no-fund
             if ($LASTEXITCODE -ne 0) {

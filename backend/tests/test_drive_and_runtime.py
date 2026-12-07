@@ -957,3 +957,141 @@ def test_colab_precondition_fallback_409_deadline_and_resource_exhausted(monkeyp
     assert rl_resp.status_code == 429
     assert sleep_delays == [2.0, 4.0]
     assert "istek sınırına ulaşıldı" in rl_resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_drive_pagination_size_cap_and_scoped_watchdog_idle_monitor() -> None:
+    import time
+
+    from app.main import check_idle_sessions_once
+
+    settings = Settings(
+        auth_proxy_url="https://auth.colab-agent.workers.dev",
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        watchdog_shared_secret="wd-secret-scope",
+        watchdog_warning_seconds=1500,
+        watchdog_shutdown_seconds=1800,
+    )
+    store = SessionStore(secret_key=settings.session_secret_key)
+    ws_manager = WebSocketManager()
+
+    # 1) Drive pagination (nextPageToken), >25MB size cap (413), non-dict metadata guard
+    def drive_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/drive/v3/files":
+            page_token = request.url.params.get("pageToken")
+            if not page_token:
+                return httpx.Response(
+                    200,
+                    json={
+                        "nextPageToken": "page-2",
+                        "files": [
+                            {"id": "nb_p1", "name": "p1.ipynb", "modifiedTime": "2026-01-01T00:00:00Z", "mimeType": "application/vnd.google.colaboratory"},
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {"id": "nb_p2", "name": "p2.ipynb", "modifiedTime": "2026-01-02T00:00:00Z", "mimeType": "application/vnd.google.colaboratory"},
+                    ]
+                },
+            )
+        if request.url.path == "/drive/v3/files/nb_huge":
+            return httpx.Response(
+                200,
+                json={"id": "nb_huge", "name": "huge.ipynb", "size": str(30 * 1024 * 1024)},
+            )
+        if request.url.path == "/drive/v3/files/nb_weird_meta":
+            if request.url.params.get("alt") == "media":
+                return httpx.Response(
+                    200,
+                    json={"cells": [{"cell_type": "code", "source": "print(1)", "metadata": None}], "metadata": {}},
+                )
+            return httpx.Response(200, json={"id": "nb_weird_meta", "name": "weird.ipynb", "size": "120"})
+        return httpx.Response(404)
+
+    drive_service = DriveService(http_client=httpx.AsyncClient(transport=httpx.MockTransport(drive_handler)))
+    listed = await drive_service.list_notebooks("tok")
+    assert [n.id for n in listed.notebooks] == ["nb_p1", "nb_p2"]
+
+    weird = await drive_service.get_notebook_content("tok", "nb_weird_meta")
+    assert len(weird.cells) == 1
+
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as huge_exc:
+        await drive_service.get_notebook_content("tok", "nb_huge")
+    assert huge_exc.value.status_code == 413
+
+    # 2) Scoped /runtime/idle-signal and backend watchdog_monitor check_idle_sessions_once
+    s1 = store.create_session(
+        user=UserProfile(id="u-a", email="a@example.com", name="A"),
+        access_token="tok-a",
+        refresh_token="ref-a",
+        expires_in=-10,
+    )
+    s1.runtime_session_id = "rt-a"
+    s1.runtime_state = "running"
+    s1.last_activity_ts = time.time() - 1550
+
+    s2 = store.create_session(
+        user=UserProfile(id="u-b", email="b@example.com", name="B"),
+        access_token="tok-b",
+    )
+    s2.runtime_session_id = "rt-b"
+    s2.runtime_state = "running"
+    s2.last_activity_ts = time.time()
+
+    mcp_ops: list[tuple[str, str]] = []
+
+    def mcp_and_auth_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://colaboratory.googleapis.com/mcp":
+            body = json.loads(request.content.decode("utf-8"))
+            mcp_ops.append((body["params"]["name"], request.headers.get("Authorization", "")))
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        return httpx.Response(404)
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(mcp_and_auth_handler)),
+    )
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_ws_manager] = lambda: ws_manager
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+
+    client = TestClient(app)
+    # Ambiguous idle-signal without session_id/runtime_session_id rejected with 409
+    ambig = client.post(
+        "/runtime/idle-signal",
+        json={"event": "idle_warning_25m", "idle_seconds": 1500, "remaining_seconds": 300},
+        headers={"X-Watchdog-Secret": "wd-secret-scope"},
+    )
+    assert ambig.status_code == 409
+
+    # Scoped idle-signal only updates s1, leaves s2 untouched
+    scoped = client.post(
+        "/runtime/idle-signal",
+        json={
+            "event": "idle_warning_25m",
+            "idle_seconds": 1500,
+            "remaining_seconds": 300,
+            "session_id": s1.session_id,
+        },
+        headers={"X-Watchdog-Secret": "wd-secret-scope"},
+    )
+    assert scoped.status_code == 200
+    assert s1.runtime_state == "warning_25m"
+    assert s2.runtime_state == "running"
+
+    # Backend watchdog monitor: at 30m idle on s1, cancels approvals, stops runtime, sets auto_closed
+    fut = ws_manager.create_approval_future(s1.session_id, "apr-wd")
+    s1.last_activity_ts = time.time() - 1850
+    await check_idle_sessions_once(app)
+    assert s1.runtime_state == "auto_closed"
+    assert s1.runtime_session_id is None
+    assert fut.cancelled() is True
+    assert s2.runtime_state == "running"
+    assert ("delete_runtime", "Bearer tok-a") in mcp_ops

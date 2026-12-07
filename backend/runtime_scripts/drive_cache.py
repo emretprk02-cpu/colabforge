@@ -43,6 +43,7 @@ DRIVE_UPLOAD_BASE = os.environ.get(
     "DRIVE_UPLOAD_BASE", "https://www.googleapis.com/upload/drive/v3"
 ).rstrip("/")
 DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
+TRUSTED_DRIVE_ORIGINS: tuple[tuple[str, str], ...] = (("https", "www.googleapis.com"),)
 
 DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB
 UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB (multiple of 256 KiB per Drive resumable spec)
@@ -152,6 +153,61 @@ def _classify_http_error(exc: urllib.error.HTTPError) -> DriveCacheError:
     )
 
 
+def is_trusted_drive_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname:
+        return False
+    return (scheme, hostname) in TRUSTED_DRIVE_ORIGINS
+
+
+def validate_drive_url(url: str, *, label: str = "Drive API URL") -> str:
+    cleaned = url.strip()
+    if not cleaned or not is_trusted_drive_url(cleaned):
+        raise DriveCacheError(
+            f"Untrusted {label} '{url}'. Only allowed Google Drive origins are permitted.",
+            code="untrusted_url",
+        )
+    return cleaned
+
+
+class _DriveAuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization and reject untrusted redirects on Google Drive requests."""
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_307
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        if not is_trusted_drive_url(redirected.full_url):
+            for header_name in list(redirected.headers.keys()):
+                if header_name.lower() == "authorization":
+                    del redirected.headers[header_name]
+            for header_name in list(redirected.unredirected_hdrs.keys()):
+                if header_name.lower() == "authorization":
+                    del redirected.unredirected_hdrs[header_name]
+            raise urllib.error.URLError(
+                f"Blocked redirect from Google Drive API to untrusted URL: {redirected.full_url}"
+            )
+        return redirected
+
+
+def _build_drive_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_DriveAuthStrippingRedirectHandler())
+
+
 def _drive_json_request(
     *,
     method: str,
@@ -160,6 +216,7 @@ def _drive_json_request(
     payload: Optional[dict[str, Any]] = None,
     timeout: float = 60.0,
 ) -> dict[str, Any]:
+    validated_url = validate_drive_url(url, label="Drive API URL")
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
@@ -169,9 +226,10 @@ def _drive_json_request(
         headers["Content-Type"] = "application/json; charset=utf-8"
         data = json.dumps(payload).encode("utf-8")
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = _build_drive_opener()
+    req = urllib.request.Request(validated_url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as exc:
@@ -180,14 +238,14 @@ def _drive_json_request(
         raise DriveCacheError(f"Network error contacting Google Drive API: {exc}") from exc
 
 
-def find_or_create_cache_folder(
+def find_cache_folder(
     *,
     token: str,
     folder_name: str = DEFAULT_FOLDER_NAME,
     api_base: Optional[str] = None,
-) -> str:
-    """Locate the app-scoped model cache folder on Google Drive or create it if absent."""
-    base = (api_base or DRIVE_API_BASE).rstrip("/")
+) -> Optional[str]:
+    """Read-only lookup of the app-scoped model cache folder on Google Drive."""
+    base = validate_drive_url((api_base or DRIVE_API_BASE).rstrip("/"), label="DRIVE_API_BASE")
     escaped_name = _escape_drive_query_literal(folder_name)
     query = (
         f"name = '{escaped_name}' and mimeType = '{DRIVE_FOLDER_MIME}' and trashed = false"
@@ -197,7 +255,17 @@ def find_or_create_cache_folder(
     files = data.get("files") or []
     if isinstance(files, list) and files and isinstance(files[0], dict) and files[0].get("id"):
         return str(files[0]["id"])
+    return None
 
+
+def create_cache_folder(
+    *,
+    token: str,
+    folder_name: str = DEFAULT_FOLDER_NAME,
+    api_base: Optional[str] = None,
+) -> str:
+    """Create the app-scoped model cache folder on Google Drive."""
+    base = validate_drive_url((api_base or DRIVE_API_BASE).rstrip("/"), label="DRIVE_API_BASE")
     created = _drive_json_request(
         method="POST",
         url=f"{base}/files?fields=id,name",
@@ -210,6 +278,19 @@ def find_or_create_cache_folder(
     return str(folder_id)
 
 
+def find_or_create_cache_folder(
+    *,
+    token: str,
+    folder_name: str = DEFAULT_FOLDER_NAME,
+    api_base: Optional[str] = None,
+) -> str:
+    """Locate the app-scoped model cache folder on Google Drive or create it if absent."""
+    existing = find_cache_folder(token=token, folder_name=folder_name, api_base=api_base)
+    if existing is not None:
+        return existing
+    return create_cache_folder(token=token, folder_name=folder_name, api_base=api_base)
+
+
 def find_cached_file(
     *,
     token: str,
@@ -218,7 +299,7 @@ def find_cached_file(
     api_base: Optional[str] = None,
 ) -> Optional[DriveFileEntry]:
     """Find the newest cached GGUF file matching `filename` inside `folder_id`."""
-    base = (api_base or DRIVE_API_BASE).rstrip("/")
+    base = validate_drive_url((api_base or DRIVE_API_BASE).rstrip("/"), label="DRIVE_API_BASE")
     escaped_name = _escape_drive_query_literal(filename)
     escaped_folder = _escape_drive_query_literal(folder_id)
     query = (
@@ -268,9 +349,15 @@ def restore_model_from_drive(
     safe_name = validate_gguf_filename(filename)
     dest_path = validate_local_nvme_dest(dest_dir)
     dest_path.mkdir(parents=True, exist_ok=True)
-    base = (api_base or DRIVE_API_BASE).rstrip("/")
+    base = validate_drive_url((api_base or DRIVE_API_BASE).rstrip("/"), label="DRIVE_API_BASE")
 
-    folder_id = find_or_create_cache_folder(token=token, folder_name=folder_name, api_base=base)
+    folder_id = find_cache_folder(token=token, folder_name=folder_name, api_base=base)
+    if folder_id is None:
+        return {
+            "found": False,
+            "folder_id": None,
+            "filename": safe_name,
+        }
     entry = find_cached_file(token=token, folder_id=folder_id, filename=safe_name, api_base=base)
     if entry is None:
         return {
@@ -299,7 +386,11 @@ def restore_model_from_drive(
         remaining_bytes = max(0, entry.size - existing_bytes)
         _check_free_disk_space(dest_path, remaining_bytes)
 
-    download_url = f"{base}/files/{urllib.parse.quote(entry.id, safe='')}?alt=media"
+    download_url = validate_drive_url(
+        f"{base}/files/{urllib.parse.quote(entry.id, safe='')}?alt=media",
+        label="Drive download URL",
+    )
+    opener = _build_drive_opener()
     attempt = 0
     while True:
         attempt += 1
@@ -313,7 +404,7 @@ def restore_model_from_drive(
         req = urllib.request.Request(download_url, headers=headers, method="GET")
 
         try:
-            with urllib.request.urlopen(req, timeout=120.0) as resp:
+            with opener.open(req, timeout=120.0) as resp:
                 status_code = getattr(resp, "status", 200)
                 if existing_bytes > 0 and status_code == 206:
                     mode = "ab"
@@ -326,6 +417,14 @@ def restore_model_from_drive(
                         if not chunk:
                             break
                         out_f.write(chunk)
+                    out_f.flush()
+                    os.fsync(out_f.fileno())
+
+            current_size = part_path.stat().st_size if part_path.is_file() else 0
+            if entry.size is not None and current_size < entry.size:
+                raise OSError(
+                    f"Truncated Drive stream for {safe_name}: received {current_size} of {entry.size} bytes."
+                )
             break
         except urllib.error.HTTPError as exc:
             if exc.code == 416 and part_path.is_file():
@@ -369,9 +468,15 @@ def _parse_drive_range_end(range_header: Optional[str]) -> Optional[int]:
     return int(match.group(1))
 
 
-def _query_resumable_upload_offset(session_url: str, total_size: int, token: str) -> int:
+def _query_resumable_upload_offset(
+    session_url: str,
+    total_size: int,
+    token: str,
+) -> tuple[int, Optional[str]]:
+    validated_session = validate_drive_url(session_url, label="Drive upload session URL")
+    opener = _build_drive_opener()
     req = urllib.request.Request(
-        session_url,
+        validated_session,
         data=b"",
         headers={
             "Authorization": f"Bearer {token}",
@@ -381,14 +486,28 @@ def _query_resumable_upload_offset(session_url: str, total_size: int, token: str
         method="PUT",
     )
     try:
-        with urllib.request.urlopen(req, timeout=60.0) as resp:
+        with opener.open(req, timeout=60.0) as resp:
+            status_code = getattr(resp, "status", 200)
+            raw_body = resp.read().decode("utf-8", errors="replace")
+            completed_id: Optional[str] = None
+            if status_code in (200, 201) and raw_body.strip():
+                try:
+                    parsed = json.loads(raw_body)
+                    if isinstance(parsed, dict) and parsed.get("id"):
+                        completed_id = str(parsed["id"])
+                except json.JSONDecodeError:
+                    pass
             end_byte = _parse_drive_range_end(resp.headers.get("Range"))
-            return (end_byte + 1) if end_byte is not None else total_size
+            if end_byte is not None:
+                return (end_byte + 1, completed_id)
+            return (total_size, completed_id)
     except urllib.error.HTTPError as exc:
         if exc.code == 308:
             end_byte = _parse_drive_range_end(exc.headers.get("Range"))
-            return (end_byte + 1) if end_byte is not None else 0
+            return ((end_byte + 1) if end_byte is not None else 0, None)
         raise _classify_http_error(exc) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise DriveCacheError(f"Failed to query resumable upload offset: {exc}") from exc
 
 
 def store_model_to_drive(
@@ -415,8 +534,10 @@ def store_model_to_drive(
     if total_size <= 0:
         raise DriveCacheError(f"Local model file is empty: {local_file}", code="empty_file")
 
-    base = (api_base or DRIVE_API_BASE).rstrip("/")
-    up_base = (upload_base or DRIVE_UPLOAD_BASE).rstrip("/")
+    base = validate_drive_url((api_base or DRIVE_API_BASE).rstrip("/"), label="DRIVE_API_BASE")
+    up_base = validate_drive_url(
+        (upload_base or DRIVE_UPLOAD_BASE).rstrip("/"), label="DRIVE_UPLOAD_BASE"
+    )
 
     folder_id = find_or_create_cache_folder(token=token, folder_name=folder_name, api_base=base)
     existing = find_cached_file(token=token, folder_id=folder_id, filename=safe_name, api_base=base)
@@ -431,6 +552,7 @@ def store_model_to_drive(
 
     metadata_bytes = json.dumps({"name": safe_name, "parents": [folder_id]}).encode("utf-8")
     init_url = f"{up_base}/files?uploadType=resumable&fields=id,name,size"
+    opener = _build_drive_opener()
     init_req = urllib.request.Request(
         init_url,
         data=metadata_bytes,
@@ -443,7 +565,7 @@ def store_model_to_drive(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(init_req, timeout=60.0) as resp:
+        with opener.open(init_req, timeout=60.0) as resp:
             session_url = resp.headers.get("Location")
     except urllib.error.HTTPError as exc:
         raise _classify_http_error(exc) from exc
@@ -452,6 +574,7 @@ def store_model_to_drive(
 
     if not session_url:
         raise DriveCacheError("Google Drive resumable upload initiation missing Location header.")
+    session_url = validate_drive_url(session_url, label="Drive upload Location header")
 
     offset = 0
     retries = 0
@@ -477,7 +600,7 @@ def store_model_to_drive(
                 method="PUT",
             )
             try:
-                with urllib.request.urlopen(put_req, timeout=180.0) as resp:
+                with opener.open(put_req, timeout=180.0) as resp:
                     status_code = getattr(resp, "status", 200)
                     raw_body = resp.read().decode("utf-8", errors="replace")
                     if status_code in (200, 201):
@@ -490,20 +613,39 @@ def store_model_to_drive(
             except urllib.error.HTTPError as exc:
                 if exc.code == 308:
                     range_end = _parse_drive_range_end(exc.headers.get("Range"))
-                    offset = (range_end + 1) if range_end is not None else (end_byte + 1)
-                    retries = 0
+                    new_offset = (range_end + 1) if range_end is not None else 0
+                    if new_offset > offset:
+                        offset = new_offset
+                        retries = 0
+                    else:
+                        retries += 1
+                        if retries > MAX_RETRIES:
+                            raise DriveCacheError(
+                                f"Drive resumable upload stalled at offset {offset} (308 without progress).",
+                                code="upload_stalled",
+                            ) from exc
+                        offset = new_offset
+                        time.sleep(min(2.0 ** (retries - 1), 16.0))
                     continue
                 if exc.code in (429, 500, 502, 503, 504) and retries < MAX_RETRIES:
                     retries += 1
                     time.sleep(min(2.0 ** (retries - 1), 16.0))
-                    offset = _query_resumable_upload_offset(session_url, total_size, token)
+                    offset, completed_id = _query_resumable_upload_offset(
+                        session_url, total_size, token
+                    )
+                    if completed_id:
+                        uploaded_file_id = completed_id
                     continue
                 raise _classify_http_error(exc) from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 if retries < MAX_RETRIES:
                     retries += 1
                     time.sleep(min(2.0 ** (retries - 1), 16.0))
-                    offset = _query_resumable_upload_offset(session_url, total_size, token)
+                    offset, completed_id = _query_resumable_upload_offset(
+                        session_url, total_size, token
+                    )
+                    if completed_id:
+                        uploaded_file_id = completed_id
                     continue
                 raise DriveCacheError(f"Drive resumable upload failed: {exc}") from exc
 

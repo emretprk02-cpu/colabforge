@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import secrets
@@ -14,6 +15,10 @@ from fastapi import Depends, HTTPException, Request, Response, WebSocket, status
 from app.config import Settings, get_settings
 from app.schemas.auth import UserProfile
 from app.schemas.runtime import GpuInfo, RuntimeState
+
+MAX_OAUTH_STATES = 5000
+MAX_SESSIONS = 1000
+ABSOLUTE_SESSION_TTL_SECONDS = 7 * 86400
 
 
 def derive_fernet_key(secret_key: str) -> bytes:
@@ -135,12 +140,20 @@ class SessionStore:
         ttl_seconds: int = 86400,
         oauth_state_ttl_seconds: int = 600,
         secret_key: Optional[str] = None,
+        *,
+        max_sessions: int = MAX_SESSIONS,
+        max_oauth_states: int = MAX_OAUTH_STATES,
+        absolute_ttl_seconds: int = ABSOLUTE_SESSION_TTL_SECONDS,
     ) -> None:
         self._ttl_seconds = ttl_seconds
         self._oauth_state_ttl_seconds = oauth_state_ttl_seconds
+        self._max_sessions = max_sessions
+        self._max_oauth_states = max_oauth_states
+        self._absolute_ttl_seconds = absolute_ttl_seconds
         self._fernet = _create_fernet(secret_key)
         self._sessions: dict[str, SessionData] = {}
         self._oauth_states: dict[str, OAuthStateRecord] = {}
+        self._refresh_locks: dict[str, asyncio.Lock] = {}
         self._lock = threading.RLock()
 
     def create_oauth_state(
@@ -159,6 +172,9 @@ class SessionStore:
         )
         with self._lock:
             self._prune_oauth_states_locked(now)
+            while len(self._oauth_states) >= self._max_oauth_states:
+                oldest_state = next(iter(self._oauth_states))
+                self._oauth_states.pop(oldest_state, None)
             self._oauth_states[record.state] = record
         return record
 
@@ -199,6 +215,9 @@ class SessionStore:
         )
         with self._lock:
             self._prune_sessions_locked(now)
+            while len(self._sessions) >= self._max_sessions:
+                oldest_sid = next(iter(self._sessions))
+                self._remove_session_locked(oldest_sid)
             self._sessions[session_id] = session
         return session
 
@@ -210,9 +229,23 @@ class SessionStore:
             session = self._sessions.get(session_id)
             if session is None:
                 return None
-            if now - session.updated_at > self._ttl_seconds:
-                self._sessions.pop(session_id, None)
+            if self._is_session_expired(session, now):
+                self._remove_session_locked(session_id)
                 return None
+            return session
+
+    def get_and_touch_session(self, session_id: Optional[str]) -> Optional[SessionData]:
+        if not session_id:
+            return None
+        now = time.time()
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return None
+            if self._is_session_expired(session, now):
+                self._remove_session_locked(session_id)
+                return None
+            session.updated_at = now
             return session
 
     def touch_session(self, session_id: str) -> Optional[SessionData]:
@@ -220,6 +253,9 @@ class SessionStore:
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None:
+                return None
+            if self._is_session_expired(session, now):
+                self._remove_session_locked(session_id)
                 return None
             session.updated_at = now
             return session
@@ -237,6 +273,9 @@ class SessionStore:
             session = self._sessions.get(session_id)
             if session is None:
                 return None
+            if self._is_session_expired(session, now):
+                self._remove_session_locked(session_id)
+                return None
             session.set_access_token(access_token)
             if refresh_token:
                 session.set_refresh_token(refresh_token)
@@ -245,11 +284,19 @@ class SessionStore:
             session.updated_at = now
             return session
 
+    def get_refresh_lock(self, session_id: str) -> asyncio.Lock:
+        with self._lock:
+            lock = self._refresh_locks.get(session_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._refresh_locks[session_id] = lock
+            return lock
+
     def delete_session(self, session_id: Optional[str]) -> bool:
         if not session_id:
             return False
         with self._lock:
-            return self._sessions.pop(session_id, None) is not None
+            return self._remove_session_locked(session_id)
 
     def list_active_sessions(self) -> list[SessionData]:
         now = time.time()
@@ -261,15 +308,26 @@ class SessionStore:
         with self._lock:
             self._sessions.clear()
             self._oauth_states.clear()
+            self._refresh_locks.clear()
+
+    def _is_session_expired(self, session: SessionData, now: float) -> bool:
+        return (
+            (now - session.updated_at) > self._ttl_seconds
+            or (now - session.created_at) > self._absolute_ttl_seconds
+        )
+
+    def _remove_session_locked(self, session_id: str) -> bool:
+        self._refresh_locks.pop(session_id, None)
+        return self._sessions.pop(session_id, None) is not None
 
     def _prune_sessions_locked(self, now: float) -> None:
         expired = [
             sid
             for sid, sess in self._sessions.items()
-            if (now - sess.updated_at) > self._ttl_seconds
+            if self._is_session_expired(sess, now)
         ]
         for sid in expired:
-            self._sessions.pop(sid, None)
+            self._remove_session_locked(sid)
 
     def _prune_oauth_states_locked(self, now: float) -> None:
         expired = [
@@ -282,16 +340,19 @@ class SessionStore:
 
 
 _default_session_store: Optional[SessionStore] = None
+_default_session_store_lock = threading.Lock()
 
 
 def get_session_store() -> SessionStore:
     global _default_session_store
     if _default_session_store is None:
-        settings = get_settings()
-        _default_session_store = SessionStore(
-            ttl_seconds=settings.session_ttl_seconds,
-            secret_key=settings.session_secret_key,
-        )
+        with _default_session_store_lock:
+            if _default_session_store is None:
+                settings = get_settings()
+                _default_session_store = SessionStore(
+                    ttl_seconds=settings.session_ttl_seconds,
+                    secret_key=settings.session_secret_key,
+                )
     return _default_session_store
 
 
@@ -349,11 +410,10 @@ def require_authenticated_session(
     store: SessionStore = Depends(get_session_store),
 ) -> SessionData:
     session_id = extract_session_id_from_request(request, settings)
-    session = store.get_session(session_id)
+    session = store.get_and_touch_session(session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required. Sign in via Central Auth Proxy.",
         )
-    store.touch_session(session.session_id)
     return session

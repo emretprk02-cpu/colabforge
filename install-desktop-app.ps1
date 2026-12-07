@@ -21,15 +21,19 @@ $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BootstrapScript = Join-Path $RootDir "scripts\bootstrap-runtime.ps1"
 $LaunchScript = Join-Path $RootDir "launch-app.ps1"
 $IconPath = Join-Path $RootDir "apps\desktop\src-tauri\icons\icon.ico"
+$PowerShellExe = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
 
-if (-not (Test-Path $LaunchScript)) {
+if (-not (Test-Path -LiteralPath $LaunchScript -PathType Leaf)) {
     throw "Missing launcher script: $LaunchScript"
 }
-if (-not (Test-Path $IconPath)) {
+if (-not (Test-Path -LiteralPath $IconPath -PathType Leaf)) {
     throw "Missing ColabForge icon: $IconPath"
 }
+if (-not (Test-Path -LiteralPath $PowerShellExe -PathType Leaf)) {
+    throw "Windows PowerShell executable not found at $PowerShellExe"
+}
 
-if (Test-Path $BootstrapScript) {
+if (Test-Path -LiteralPath $BootstrapScript -PathType Leaf) {
     . $BootstrapScript
     Unblock-ProjectFiles -RootDir $RootDir
 } elseif (-not $ShortcutsOnly) {
@@ -44,11 +48,11 @@ $WshShell = New-Object -ComObject WScript.Shell
 
 function New-ColabForgeShortcut([string]$ShortcutPath) {
     $parent = Split-Path -Parent $ShortcutPath
-    if (-not (Test-Path $parent)) {
+    if (-not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
     $shortcut = $WshShell.CreateShortcut($ShortcutPath)
-    $shortcut.TargetPath = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $shortcut.TargetPath = $PowerShellExe
     $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$LaunchScript`""
     $shortcut.WorkingDirectory = $RootDir
     $shortcut.IconLocation = "$IconPath,0"

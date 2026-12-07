@@ -1,17 +1,33 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings, get_settings
 from app.main import create_app
-from app.routers.auth import OAUTH_STATE_COOKIE_NAME, get_oauth_http_client
-from app.services.session_store import SessionStore, get_session_store
+from app.routers.auth import (
+    OAUTH_STATE_COOKIE_NAME,
+    _extract_request_hostname,
+    get_oauth_http_client,
+)
+from app.schemas.auth import UserProfile
+from app.services.session_store import (
+    ABSOLUTE_SESSION_TTL_SECONDS,
+    MAX_OAUTH_STATES,
+    MAX_SESSIONS,
+    SessionStore,
+    get_session_store,
+)
 
 
 def _build_test_settings() -> Settings:
@@ -288,3 +304,257 @@ def test_auth_loopback_host_and_origin_parity_with_strict_cors_guard() -> None:
         "http://127.0.0.1:8000/auth/callback",
         "http://localhost:8000/auth/callback",
     ]
+
+
+def test_extract_hostname_ipv6_and_referer_loopback_parity() -> None:
+    fake_req = SimpleNamespace(
+        url=SimpleNamespace(hostname=None),
+        headers={"host": "[::1]:8000"},
+    )
+    assert _extract_request_hostname(fake_req) == "::1"  # type: ignore[arg-type]
+
+    settings = Settings(
+        auth_proxy_url="https://auth.colab-agent.workers.dev",
+        local_auth_callback_url="http://localhost:8000/auth/callback",
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000,http://127.0.0.1:3000,tauri://localhost",
+        cookie_secure=False,
+    )
+    store = SessionStore(secret_key=settings.session_secret_key)
+    captured_fe: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://auth.colab-agent.workers.dev/auth/exchange":
+            return httpx.Response(
+                200,
+                json={"access_token": "ya29.ref", "refresh_token": "1//ref", "expires_in": 3600},
+            )
+        if str(request.url) == "https://www.googleapis.com/oauth2/v2/userinfo":
+            return httpx.Response(
+                200,
+                json={"id": "u-ref", "email": "ref@example.com", "name": "Ref", "verified_email": True},
+            )
+        return httpx.Response(404)
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_oauth_http_client] = lambda: async_client
+
+    # 1) Redirect mode with Referer fallback (no Origin header)
+    client = TestClient(app)
+    login_resp = client.get(
+        "/auth/login",
+        headers={"Host": "127.0.0.1:8000", "Referer": "http://127.0.0.1:3000/login"},
+        follow_redirects=False,
+    )
+    assert login_resp.status_code == 302
+    proxy_query = parse_qs(urlparse(login_resp.headers["location"]).query)
+    assert proxy_query["redirect_uri"] == ["http://127.0.0.1:8000/auth/callback"]
+    cb_resp = client.get(
+        f"/auth/callback?exchange_code=ref-code&state={proxy_query['state'][0]}",
+        headers={"Host": "127.0.0.1:8000"},
+        follow_redirects=False,
+    )
+    assert cb_resp.status_code == 302
+    assert cb_resp.headers["location"] == "http://127.0.0.1:3000/"
+
+    # 2) Mismatched Host (localhost) vs Origin (127.0.0.1) enforces parity onto cookie host (localhost)
+    client_mismatch = TestClient(app)
+    mismatch_login = client_mismatch.get(
+        "/auth/login?mode=json",
+        headers={"Host": "localhost:8000", "Origin": "http://127.0.0.1:3000"},
+    )
+    m_data = mismatch_login.json()
+    m_cb = client_mismatch.get(
+        f"/auth/callback?exchange_code=m-code&state={m_data['state']}",
+        headers={"Host": "localhost:8000"},
+        follow_redirects=False,
+    )
+    assert m_cb.status_code == 302
+    captured_fe.append(m_cb.headers["location"])
+    assert captured_fe == ["http://localhost:3000/"]
+
+
+def test_auth_callback_hardening_old_session_cleanup_502_403_and_logout_ws_close() -> None:
+    settings = _build_test_settings()
+    store = SessionStore(secret_key=settings.session_secret_key)
+    mode = {"behavior": "ok"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://auth.colab-agent.workers.dev/auth/exchange":
+            if mode["behavior"] == "network_err":
+                raise httpx.ConnectError("upstream unreachable", request=request)
+            if mode["behavior"] == "bad_json":
+                return httpx.Response(200, content=b"{not-json")
+            return httpx.Response(
+                200,
+                json={"access_token": "ya29.tok", "refresh_token": "1//ref", "expires_in": 3600},
+            )
+        if str(request.url) == "https://www.googleapis.com/oauth2/v2/userinfo":
+            if mode["behavior"] == "unverified":
+                return httpx.Response(
+                    200,
+                    json={"id": "u-1", "email": "unverified@example.com", "name": "NoVerify"},
+                )
+            return httpx.Response(
+                200,
+                json={"id": "u-1", "email": "ok@example.com", "name": "OK", "verified_email": True},
+            )
+        return httpx.Response(404)
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_oauth_http_client] = lambda: async_client
+
+    client = TestClient(app)
+
+    # 1) Callback error clears stale OAuth state cookie
+    state1 = client.get("/auth/login?mode=json").json()["state"]
+    err_cb = client.get(f"/auth/callback?error=access_denied&state={state1}")
+    assert err_cb.status_code == 400
+    assert f'{OAUTH_STATE_COOKIE_NAME}=""' in err_cb.headers.get("set-cookie", "")
+
+    # 2) Network error -> 502 and clears OAuth state cookie
+    mode["behavior"] = "network_err"
+    state2 = client.get("/auth/login?mode=json").json()["state"]
+    net_cb = client.get(f"/auth/callback?exchange_code=c&state={state2}")
+    assert net_cb.status_code == 502
+    assert f'{OAUTH_STATE_COOKIE_NAME}=""' in net_cb.headers.get("set-cookie", "")
+
+    # 3) Malformed JSON -> 502
+    mode["behavior"] = "bad_json"
+    state3 = client.get("/auth/login?mode=json").json()["state"]
+    json_cb = client.get(f"/auth/callback?exchange_code=c&state={state3}")
+    assert json_cb.status_code == 502
+
+    # 4) Missing/false verified_email -> 403
+    mode["behavior"] = "unverified"
+    state4 = client.get("/auth/login?mode=json").json()["state"]
+    unverified_cb = client.get(f"/auth/callback?exchange_code=c&state={state4}")
+    assert unverified_cb.status_code == 403
+
+    # 5) Re-login deletes pre-existing session (no orphaned session)
+    mode["behavior"] = "ok"
+    old_session = store.create_session(
+        user=UserProfile(id="old-u", email="old@example.com", name="Old"),
+        access_token="old-tok",
+    )
+    client.cookies.set(
+        settings.session_cookie_name,
+        old_session.session_id,
+        domain="testserver.local",
+    )
+    state5 = client.get("/auth/login?mode=json").json()["state"]
+    ok_cb = client.get(f"/auth/callback?exchange_code=c&state={state5}", follow_redirects=False)
+    assert ok_cb.status_code == 302
+    assert store.get_session(old_session.session_id) is None
+    new_sid = ok_cb.cookies.get(settings.session_cookie_name)
+    assert new_sid and new_sid != old_session.session_id
+
+    # 6) Logout invokes ws_manager.close_session_connections(session_id)
+    fake_ws_mgr = SimpleNamespace(close_session_connections=AsyncMock(return_value=1))
+    with patch("app.routers.auth.get_ws_manager", return_value=fake_ws_mgr):
+        logout_resp = client.post("/auth/logout")
+    assert logout_resp.status_code == 200
+    fake_ws_mgr.close_session_connections.assert_awaited_once_with(new_sid)
+
+
+@pytest.mark.asyncio
+async def test_auth_refresh_singleflight_lock_and_upstream_failure_handling() -> None:
+    settings = _build_test_settings()
+    store = SessionStore(secret_key=settings.session_secret_key)
+    session = store.create_session(
+        user=UserProfile(id="r-u", email="r@example.com", name="Refresh"),
+        access_token="initial-access",
+        refresh_token="1//refresh",
+        expires_in=60,
+    )
+
+    upstream_calls = 0
+    refresh_mode = {"kind": "ok"}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        if str(request.url) == "https://auth.colab-agent.workers.dev/auth/refresh":
+            upstream_calls += 1
+            await asyncio.sleep(0.05)
+            if refresh_mode["kind"] == "net_err":
+                raise httpx.ConnectError("network down", request=request)
+            if refresh_mode["kind"] == "delete_mid_flight":
+                store.delete_session(session.session_id)
+            return httpx.Response(
+                200,
+                json={"access_token": "fresh-access-1", "expires_in": 3600},
+            )
+        return httpx.Response(404)
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_oauth_http_client] = lambda: async_client
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+        cookies={settings.session_cookie_name: session.session_id},
+    ) as client:
+        r1, r2 = await asyncio.gather(
+            client.post("/auth/refresh"),
+            client.post("/auth/refresh"),
+        )
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert upstream_calls == 1
+        assert store.get_session(session.session_id).get_access_token() == "fresh-access-1"  # type: ignore[union-attr]
+
+        refresh_mode["kind"] = "net_err"
+        err_resp = await client.post("/auth/refresh")
+        assert err_resp.status_code == 502
+
+        refresh_mode["kind"] = "delete_mid_flight"
+        deleted_resp = await client.post("/auth/refresh")
+        assert deleted_resp.status_code == 401
+
+
+def test_session_store_limits_absolute_ttl_and_refresh_lock_cleanup() -> None:
+    assert MAX_OAUTH_STATES == 5000
+    assert MAX_SESSIONS == 1000
+    assert ABSOLUTE_SESSION_TTL_SECONDS == 7 * 86400
+
+    store = SessionStore(
+        ttl_seconds=600,
+        secret_key="x" * 15 + "y",
+        max_sessions=2,
+        max_oauth_states=2,
+        absolute_ttl_seconds=5,
+    )
+
+    s1 = store.create_oauth_state()
+    s2 = store.create_oauth_state()
+    s3 = store.create_oauth_state()
+    assert store.consume_oauth_state(s1.state) is None
+    assert store.consume_oauth_state(s2.state) is not None
+    assert store.consume_oauth_state(s3.state) is not None
+
+    u = UserProfile(id="u1", email="u1@example.com", name="U1")
+    sess1 = store.create_session(user=u, access_token="t1")
+    sess2 = store.create_session(user=u, access_token="t2")
+    sess3 = store.create_session(user=u, access_token="t3")
+    assert store.get_session(sess1.session_id) is None
+    assert store.get_session(sess2.session_id) is not None
+    assert store.get_session(sess3.session_id) is not None
+
+    lock = store.get_refresh_lock(sess2.session_id)
+    assert isinstance(lock, asyncio.Lock)
+    assert store.delete_session(sess2.session_id) is True
+    assert sess2.session_id not in store._refresh_locks
+
+    # Absolute TTL expiry blocks atomic get_and_touch_session even if updated_at is fresh
+    sess3.created_at = time.time() - 10
+    sess3.updated_at = time.time()
+    assert store.get_and_touch_session(sess3.session_id) is None

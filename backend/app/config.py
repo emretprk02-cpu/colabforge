@@ -9,6 +9,65 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+_ALLOWED_ORIGIN_SCHEMES = frozenset({"http", "https", "tauri"})
+_WEAK_SESSION_SECRET_EXACT = frozenset(
+    {
+        "changeme",
+        "change-me",
+        "change-this",
+        "secret",
+        "password",
+        "default",
+        "dev-secret",
+        "test-secret",
+        "placeholder",
+        "session-secret",
+        "session_secret_key",
+    }
+)
+_WEAK_SESSION_SECRET_PREFIXES = (
+    "replace-with-",
+    "replace_with_",
+    "changeme",
+    "change-me",
+    "change-this",
+    "your-secret",
+    "your_secret",
+    "secret",
+    "password",
+)
+
+
+def _validate_origin(raw_origin: str, field_name: str) -> str:
+    cleaned = raw_origin.strip().rstrip("/")
+    if not cleaned or "*" in cleaned:
+        raise ValueError(f"Wildcard '*' is strictly forbidden in {field_name}")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"Invalid whitespace or control characters in {field_name}: {raw_origin!r}")
+    if "://" not in cleaned:
+        raise ValueError(f"Invalid origin format in {field_name}: {raw_origin!r}")
+
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_ORIGIN_SCHEMES:
+        raise ValueError(
+            f"Unsupported origin scheme {scheme!r} in {field_name}; allowed: http, https, tauri"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"Userinfo ('@') is strictly forbidden in {field_name}")
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise ValueError(f"Missing valid hostname in {field_name}: {raw_origin!r}")
+
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"Origin in {field_name} must not include path, query, or fragment: {raw_origin!r}"
+        )
+
+    return f"{scheme}://{parsed.netloc}"
+
+
 def _parse_origins(raw: Any) -> list[str]:
     if isinstance(raw, str):
         items = [part.strip() for part in raw.split(",") if part.strip()]
@@ -20,13 +79,7 @@ def _parse_origins(raw: Any) -> list[str]:
     if not items:
         raise ValueError("ALLOWED_ORIGINS cannot be empty")
 
-    for origin in items:
-        if origin == "*" or "*" in origin:
-            raise ValueError("Wildcard '*' is strictly forbidden in ALLOWED_ORIGINS")
-        if "://" not in origin:
-            raise ValueError(f"Invalid origin format in ALLOWED_ORIGINS: {origin!r}")
-
-    return items
+    return [_validate_origin(origin, "ALLOWED_ORIGINS") for origin in items]
 
 
 class Settings(BaseSettings):
@@ -132,15 +185,48 @@ class Settings(BaseSettings):
             "(localhost/127.0.0.1) or Tauri deep-link colabagent://auth/callback"
         )
 
+    @field_validator("session_secret_key")
+    @classmethod
+    def validate_session_secret_key(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 16:
+            raise ValueError("SESSION_SECRET_KEY must be at least 16 non-whitespace characters")
+        lowered = cleaned.lower()
+        if (
+            len(set(cleaned)) <= 1
+            or lowered in _WEAK_SESSION_SECRET_EXACT
+            or lowered.startswith(_WEAK_SESSION_SECRET_PREFIXES)
+            or "replace-with-" in lowered
+            or "changeme" in lowered
+        ):
+            raise ValueError(
+                "SESSION_SECRET_KEY must not be a weak placeholder or repeated character"
+            )
+        return cleaned
+
+    @field_validator("cookie_domain")
+    @classmethod
+    def validate_cookie_domain(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if (
+            "://" in cleaned
+            or "/" in cleaned
+            or "?" in cleaned
+            or "#" in cleaned
+            or ":" in cleaned
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+        ):
+            raise ValueError(
+                "COOKIE_DOMAIN must be a bare hostname without scheme, port, path, or control characters"
+            )
+        return cleaned
+
     @field_validator("frontend_origin")
     @classmethod
     def validate_frontend_origin(cls, value: str) -> str:
-        cleaned = value.strip().rstrip("/")
-        if not cleaned or "*" in cleaned:
-            raise ValueError("FRONTEND_ORIGIN must be an explicit origin and cannot contain '*'")
-        if "://" not in cleaned:
-            raise ValueError("FRONTEND_ORIGIN must include a scheme (e.g. http://localhost:3000)")
-        return cleaned
+        return _validate_origin(value, "FRONTEND_ORIGIN")
 
     @field_validator("allowed_origins")
     @classmethod

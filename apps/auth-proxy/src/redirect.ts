@@ -14,7 +14,7 @@ export class RedirectValidationError extends Error {
   }
 }
 
-function normalizeExactCallbackUri(raw: string): string {
+export function normalizeExactCallbackUri(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new RedirectValidationError("redirect_uri cannot be empty.");

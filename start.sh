@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Colab Agent IDE (v2.0) — Single-command Linux/macOS launcher
+# Colab Agent IDE (v2.0) -- Single-command Linux/macOS launcher
 # Zero Client Secrets: authenticates via Centralized Auth Proxy (AUTH_PROXY_URL).
 # Usage:
 #   ./start.sh [--backend-port 8000] [--web-port 3000] [--skip-install]
@@ -9,7 +9,18 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SOURCE="${BASH_SOURCE[0]:-$0}"
+while [[ -L "${SOURCE}" ]]; do
+  DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+  TARGET="$(readlink "${SOURCE}")"
+  if [[ "${TARGET}" == /* ]]; then
+    SOURCE="${TARGET}"
+  else
+    SOURCE="${DIR}/${TARGET}"
+  fi
+done
+ROOT_DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+
 BACKEND_DIR="${ROOT_DIR}/backend"
 WEB_DIR="${ROOT_DIR}/apps/web"
 ROOT_ENV="${ROOT_DIR}/.env"
@@ -62,14 +73,15 @@ done
 validate_port() {
   local label="$1"
   local val="$2"
-  if ! [[ "${val}" =~ ^[0-9]+$ ]] || (( val < 1024 || val > 65535 )); then
+  if ! [[ "${val}" =~ ^[0-9]+$ ]] || (( 10#${val} < 1024 || 10#${val} > 65535 )); then
     echo "[colab-agent-ide] ERROR: ${label} must be an integer between 1024 and 65535 (got '${val}')." >&2
     exit 1
   fi
+  printf -v "$3" '%d' "$((10#${val}))"
 }
 
-validate_port "--backend-port" "${BACKEND_PORT}"
-validate_port "--web-port" "${WEB_PORT}"
+validate_port "--backend-port" "${BACKEND_PORT}" BACKEND_PORT
+validate_port "--web-port" "${WEB_PORT}" WEB_PORT
 
 if [[ "${BACKEND_PORT}" -eq "${WEB_PORT}" ]]; then
   echo "[colab-agent-ide] ERROR: --backend-port and --web-port must be different." >&2
@@ -84,30 +96,141 @@ log_warn() {
   printf '\033[0;33m[colab-agent-ide] WARNING:\033[0m %s\n' "$1"
 }
 
-PYTHON_BIN="$(command -v python3 || command -v python || true)"
+find_python_bin() {
+  local cand=""
+  for cand in python3.12 python3.11 python3.13 python3 python; do
+    if command -v "${cand}" >/dev/null 2>&1; then
+      if "${cand}" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        command -v "${cand}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+PYTHON_BIN="$(find_python_bin || true)"
 if [[ -z "${PYTHON_BIN}" ]]; then
-  echo "[colab-agent-ide] ERROR: Python 3.12+ is required." >&2
+  echo "[colab-agent-ide] ERROR: Python 3.11+ is required." >&2
   exit 1
 fi
+
+check_node_version() {
+  if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+    return 1
+  fi
+  local ver_raw=""
+  ver_raw="$(node -v 2>/dev/null || true)"
+  "${PYTHON_BIN}" - "${ver_raw}" <<'PY'
+import re, sys
+raw = sys.argv[1].strip()
+m = re.match(r"^v(\d+)\.(\d+)\.(\d+)", raw)
+if not m:
+    sys.exit(1)
+major, minor = int(m.group(1)), int(m.group(2))
+sys.exit(0 if (major > 18 or (major == 18 and minor >= 18)) else 1)
+PY
+}
 
 generate_secret() {
   "${PYTHON_BIN}" -c "import secrets; print(secrets.token_urlsafe(36))"
 }
 
-init_env_with_secrets() {
-  local target_file="$1"
-  local template_file="$2"
-  local session_secret="$3"
-  local watchdog_secret="$4"
-  "${PYTHON_BIN}" - "$target_file" "$template_file" "$session_secret" "$watchdog_secret" <<'PY'
-import pathlib, re, sys
-target, template, s_key, w_key = sys.argv[1:5]
-text = pathlib.Path(template).read_text(encoding="utf-8")
-text = re.sub(r"(?m)^SESSION_SECRET_KEY=replace-with-.*$", f"SESSION_SECRET_KEY={s_key}", text)
-text = re.sub(r"(?m)^WATCHDOG_SHARED_SECRET=replace-with-.*$", f"WATCHDOG_SHARED_SECRET={w_key}", text)
-pathlib.Path(target).write_text(text, encoding="utf-8")
+init_or_migrate_env() {
+  local root_env="$1"
+  local root_example="$2"
+  local backend_env="$3"
+  local backend_example="$4"
+  local session_secret="$5"
+  local watchdog_secret="$6"
+  "${PYTHON_BIN}" - "$root_env" "$root_example" "$backend_env" "$backend_example" "$session_secret" "$watchdog_secret" <<'PY'
+import os, pathlib, re, shutil, sys
+
+root_env, root_example, backend_env, backend_example, s_key, w_key = sys.argv[1:7]
+default_proxy = "https://auth-proxy-steel.vercel.app"
+
+def update_text(text: str) -> str:
+    text = re.sub(
+        r'(?m)^SESSION_SECRET_KEY=(?:["\']?)replace-with-[^\r\n]*(\r?)$',
+        rf"SESSION_SECRET_KEY={s_key}\1",
+        text,
+    )
+    text = re.sub(
+        r'(?m)^WATCHDOG_SHARED_SECRET=(?:["\']?)replace-with-[^\r\n]*(\r?)$',
+        rf"WATCHDOG_SHARED_SECRET={w_key}\1",
+        text,
+    )
+    text = re.sub(
+        r'(?m)^AUTH_PROXY_URL=(?:["\']?)https://auth\.colab-agent\.workers\.dev/?(?:["\']?)[ \t]*(\r?)$',
+        rf"AUTH_PROXY_URL={default_proxy}\1",
+        text,
+    )
+    return text
+
+def render_template(tpl_path: str, out_path: str) -> None:
+    text = pathlib.Path(tpl_path).read_text(encoding="utf-8")
+    pathlib.Path(out_path).write_text(update_text(text), encoding="utf-8")
+
+if not os.path.exists(backend_env):
+    if os.path.exists(root_env):
+        shutil.copyfile(root_env, backend_env)
+    elif os.path.exists(backend_example):
+        render_template(backend_example, backend_env)
+    elif os.path.exists(root_example):
+        render_template(root_example, backend_env)
+
+if not os.path.exists(root_env) and os.path.exists(root_example):
+    render_template(root_example, root_env)
+
+for env_path in (backend_env, root_env):
+    if os.path.exists(env_path):
+        raw = pathlib.Path(env_path).read_text(encoding="utf-8")
+        updated = update_text(raw)
+        if updated != raw:
+            pathlib.Path(env_path).write_text(updated, encoding="utf-8")
 PY
-  chmod 600 "${target_file}" 2>/dev/null || true
+  [[ -f "${backend_env}" ]] && chmod 600 "${backend_env}" 2>/dev/null || true
+  [[ -f "${root_env}" ]] && chmod 600 "${root_env}" 2>/dev/null || true
+}
+
+load_dotenv() {
+  local env_file="$1"
+  [[ -f "${env_file}" ]] || return 0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    local trimmed="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "${trimmed}" || "${trimmed}" == \#* ]] && continue
+    [[ "${trimmed}" == *=* ]] || continue
+
+    local key="${trimmed%%=*}"
+    local val="${trimmed#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+
+    if ! printf '%s' "${key}" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'; then
+      continue
+    fi
+
+    if [[ ${#val} -ge 2 ]]; then
+      if [[ "${val}" == \"*\" ]]; then
+        local inner="${val:1:${#val}-2}"
+        if [[ "${inner}" != *\"* ]]; then
+          val="${inner}"
+        fi
+      elif [[ "${val}" == \'*\' ]]; then
+        local inner="${val:1:${#val}-2}"
+        if [[ "${inner}" != *\'* ]]; then
+          val="${inner}"
+        fi
+      fi
+    fi
+
+    if ! printenv "${key}" >/dev/null 2>&1; then
+      export "${key}=${val}"
+    fi
+  done < "${env_file}"
 }
 
 check_port_free() {
@@ -126,32 +249,9 @@ PY
 }
 
 # 1. Ensure .env configuration exists with real cryptographic local secrets (Zero Client Secrets)
-GENERATED_SESSION_SECRET=""
-GENERATED_WATCHDOG_SECRET=""
-
-if [[ ! -f "${BACKEND_ENV}" || ! -f "${ROOT_ENV}" ]]; then
-  GENERATED_SESSION_SECRET="$(generate_secret)"
-  GENERATED_WATCHDOG_SECRET="$(generate_secret)"
-fi
-
-if [[ ! -f "${BACKEND_ENV}" ]]; then
-  if [[ -f "${ROOT_ENV}" ]]; then
-    cp "${ROOT_ENV}" "${BACKEND_ENV}"
-    chmod 600 "${BACKEND_ENV}" 2>/dev/null || true
-    log_info "Copied root .env to backend/.env"
-  elif [[ -f "${BACKEND_ENV_EXAMPLE}" ]]; then
-    init_env_with_secrets "${BACKEND_ENV}" "${BACKEND_ENV_EXAMPLE}" "${GENERATED_SESSION_SECRET}" "${GENERATED_WATCHDOG_SECRET}"
-    log_info "Created backend/.env with freshly generated cryptographic SESSION_SECRET_KEY and WATCHDOG_SHARED_SECRET."
-  elif [[ -f "${ROOT_ENV_EXAMPLE}" ]]; then
-    init_env_with_secrets "${BACKEND_ENV}" "${ROOT_ENV_EXAMPLE}" "${GENERATED_SESSION_SECRET}" "${GENERATED_WATCHDOG_SECRET}"
-    log_info "Created backend/.env from .env.example with freshly generated cryptographic secrets."
-  fi
-fi
-
-if [[ ! -f "${ROOT_ENV}" && -f "${ROOT_ENV_EXAMPLE}" ]]; then
-  init_env_with_secrets "${ROOT_ENV}" "${ROOT_ENV_EXAMPLE}" "${GENERATED_SESSION_SECRET}" "${GENERATED_WATCHDOG_SECRET}"
-  log_info "Created root .env with freshly generated cryptographic secrets."
-fi
+GENERATED_SESSION_SECRET="$(generate_secret)"
+GENERATED_WATCHDOG_SECRET="$(generate_secret)"
+init_or_migrate_env "${ROOT_ENV}" "${ROOT_ENV_EXAMPLE}" "${BACKEND_ENV}" "${BACKEND_ENV_EXAMPLE}" "${GENERATED_SESSION_SECRET}" "${GENERATED_WATCHDOG_SECRET}"
 
 if [[ "${USE_DOCKER}" -eq 1 ]]; then
   log_info "Starting Colab Agent IDE via Docker Compose..."
@@ -159,26 +259,40 @@ if [[ "${USE_DOCKER}" -eq 1 ]]; then
   exec docker compose up --build
 fi
 
-# Safely load environment variables from .env and backend/.env without printing values
-set -a
-# shellcheck disable=SC1090
-[[ -f "${ROOT_ENV}" ]] && source "${ROOT_ENV}"
-# shellcheck disable=SC1090
-[[ -f "${BACKEND_ENV}" ]] && source "${BACKEND_ENV}"
-set +a
+# Safely load environment variables from backend/.env and .env without overwriting caller env vars
+load_dotenv "${BACKEND_ENV}"
+load_dotenv "${ROOT_ENV}"
 
-export AUTH_PROXY_URL="${AUTH_PROXY_URL:-https://auth-proxy-steel.vercel.app}"
+if [[ -z "${AUTH_PROXY_URL:-}" || "${AUTH_PROXY_URL}" == "https://auth.colab-agent.workers.dev" ]]; then
+  export AUTH_PROXY_URL="https://auth-proxy-steel.vercel.app"
+fi
 export NEXT_PUBLIC_API_URL="http://localhost:${BACKEND_PORT}"
 export NEXT_PUBLIC_WS_URL="ws://localhost:${BACKEND_PORT}/ws/agent"
 export LOCAL_AUTH_CALLBACK_URL="http://localhost:${BACKEND_PORT}/auth/callback"
 export FRONTEND_ORIGIN="http://localhost:${WEB_PORT}"
 
-DEFAULT_ORIGINS="http://localhost:${WEB_PORT},http://127.0.0.1:${WEB_PORT},tauri://localhost,http://tauri.localhost"
-if [[ -z "${ALLOWED_ORIGINS:-}" ]]; then
-  export ALLOWED_ORIGINS="${DEFAULT_ORIGINS}"
-elif [[ "${ALLOWED_ORIGINS}" != *"http://localhost:${WEB_PORT}"* ]]; then
-  export ALLOWED_ORIGINS="${ALLOWED_ORIGINS},http://localhost:${WEB_PORT},http://127.0.0.1:${WEB_PORT}"
-fi
+ALLOWED_ORIGINS="$("${PYTHON_BIN}" - "${WEB_PORT}" "${ALLOWED_ORIGINS:-}" <<'PY'
+import sys
+web_port = sys.argv[1]
+existing = sys.argv[2]
+required = [
+    f"http://localhost:{web_port}",
+    f"http://127.0.0.1:{web_port}",
+    "tauri://localhost",
+    "http://tauri.localhost",
+]
+items = []
+for part in existing.split(","):
+    p = part.strip()
+    if p and p not in items:
+        items.append(p)
+for req in required:
+    if req not in items:
+        items.append(req)
+print(",".join(items))
+PY
+)"
+export ALLOWED_ORIGINS
 
 # 2. Verify port availability
 if ! check_port_free "${BACKEND_PORT}"; then
@@ -190,9 +304,9 @@ if ! check_port_free "${WEB_PORT}"; then
   exit 1
 fi
 
-# 3. Verify Node.js toolchain
-if ! command -v npm >/dev/null 2>&1; then
-  echo "[colab-agent-ide] ERROR: Node.js 22+ (npm) is required." >&2
+# 3. Verify Node.js >= 18.18 toolchain
+if ! check_node_version; then
+  echo "[colab-agent-ide] ERROR: Node.js 18.18+ (and npm) is required." >&2
   exit 1
 fi
 
@@ -206,7 +320,11 @@ fi
 
 if [[ "${SKIP_INSTALL}" -eq 0 ]]; then
   log_info "Installing/verifying backend Python dependencies..."
-  "${VENV_PYTHON}" -m pip install --quiet -r "${BACKEND_DIR}/requirements.txt"
+  REQ_FILE="${BACKEND_DIR}/requirements-runtime.txt"
+  if [[ ! -f "${REQ_FILE}" ]]; then
+    REQ_FILE="${BACKEND_DIR}/requirements.txt"
+  fi
+  "${VENV_PYTHON}" -m pip install --disable-pip-version-check --prefer-binary --quiet -r "${REQ_FILE}"
 fi
 
 # 5. Prepare Frontend Node.js dependencies
@@ -219,14 +337,22 @@ fi
 BACKEND_PID=""
 FRONTEND_PID=""
 
+kill_pid_and_children() {
+  local pid="$1"
+  [[ -z "${pid}" ]] && return 0
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -P "${pid}" 2>/dev/null || true
+  fi
+  if kill -0 "${pid}" 2>/dev/null; then
+    kill "${pid}" 2>/dev/null || true
+  fi
+}
+
 cleanup() {
+  trap - EXIT INT TERM
   log_info "Stopping Colab Agent IDE services..."
-  if [[ -n "${FRONTEND_PID}" ]] && kill -0 "${FRONTEND_PID}" 2>/dev/null; then
-    kill "${FRONTEND_PID}" 2>/dev/null || true
-  fi
-  if [[ -n "${BACKEND_PID}" ]] && kill -0 "${BACKEND_PID}" 2>/dev/null; then
-    kill "${BACKEND_PID}" 2>/dev/null || true
-  fi
+  kill_pid_and_children "${FRONTEND_PID}"
+  kill_pid_and_children "${BACKEND_PID}"
   wait 2>/dev/null || true
   log_info "Shutdown complete."
 }
@@ -247,7 +373,14 @@ for _ in $(seq 1 25); do
     echo "[colab-agent-ide] ERROR: Backend exited prematurely." >&2
     exit 1
   fi
-  if "${VENV_PYTHON}" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${BACKEND_PORT}/health', timeout=2)" >/dev/null 2>&1; then
+  if "${VENV_PYTHON}" - "${BACKEND_PORT}" <<'PY' >/dev/null 2>&1
+import json, sys, urllib.request
+port = sys.argv[1]
+with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+    sys.exit(0 if data.get("status") == "ok" and data.get("service") == "colab-agent-ide-backend" else 1)
+PY
+  then
     HEALTHY=1
     break
   fi
@@ -277,4 +410,12 @@ echo "  Press Ctrl+C to stop both services cleanly."
 echo "================================================================="
 echo ""
 
-wait -n "${BACKEND_PID}" "${FRONTEND_PID}" 2>/dev/null || wait "${BACKEND_PID}" "${FRONTEND_PID}"
+while true; do
+  if ! kill -0 "${BACKEND_PID}" 2>/dev/null; then
+    break
+  fi
+  if ! kill -0 "${FRONTEND_PID}" 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done

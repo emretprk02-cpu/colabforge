@@ -9,8 +9,9 @@ const HEALTH_TIMEOUT_SECS: u64 = 3;
 
 /// Public Centralized Auth Proxy URL (Zero Client Secrets: no OAuth secrets exist in this binary).
 /// Can be customized at compile time via `AUTH_PROXY_URL` environment variable.
+/// OAuth authentication completes via the web-proxy HTTP callback on localhost.
 const DEFAULT_AUTH_PROXY_URL: &str = "https://auth-proxy-steel.vercel.app";
-const DEEP_LINK_CALLBACK_URI: &str = "colabagent://auth/callback";
+const AUTH_CALLBACK_MODE: &str = "web_proxy_callback";
 
 #[derive(Debug, Serialize)]
 pub struct BackendHealthStatus {
@@ -29,7 +30,7 @@ pub struct DesktopMetadata {
     pub platform: String,
     pub backend_health_url: String,
     pub auth_proxy_url: String,
-    pub deep_link_callback_uri: String,
+    pub auth_callback_mode: String,
 }
 
 fn resolved_auth_proxy_url() -> String {
@@ -42,24 +43,57 @@ fn resolved_auth_proxy_url() -> String {
     }
 }
 
-/// Performs a strict localhost-only HTTP/1.1 GET /health probe against the FastAPI backend.
-/// Restricting the target address to 127.0.0.1 prevents SSRF from the webview layer.
-#[tauri::command]
-fn check_backend_health(port: Option<u16>) -> BackendHealthStatus {
-    let target_port = port.unwrap_or(DEFAULT_BACKEND_PORT);
-    let url = format!("http://127.0.0.1:{}/health", target_port);
+fn find_header_end(raw: &[u8]) -> Option<usize> {
+    raw.windows(4).position(|w| w == b"\r\n\r\n")
+}
 
-    if target_port < 1024 {
-        return BackendHealthStatus {
-            healthy: false,
-            status_code: None,
-            service: None,
-            version: None,
-            url,
-            error: Some("Refusing privileged port (<1024) for backend health check.".to_string()),
-        };
+fn is_chunked_transfer_encoding(headers_text: &str) -> bool {
+    headers_text.lines().any(|line| {
+        if let Some((name, value)) = line.split_once(':') {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        } else {
+            false
+        }
+    })
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+
+    loop {
+        let crlf_pos = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "Malformed chunked response: missing chunk size CRLF".to_string())?;
+        let size_line = std::str::from_utf8(&rest[..crlf_pos])
+            .map_err(|_| "Malformed chunked response: non-UTF8 chunk size".to_string())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "Malformed chunked response: invalid chunk length".to_string())?;
+
+        rest = &rest[crlf_pos + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if rest.len() < chunk_len + 2 {
+            return Err("Malformed chunked response: truncated chunk payload".to_string());
+        }
+        out.extend_from_slice(&rest[..chunk_len]);
+        if &rest[chunk_len..chunk_len + 2] != b"\r\n" {
+            return Err("Malformed chunked response: missing chunk terminator".to_string());
+        }
+        rest = &rest[chunk_len + 2..];
     }
 
+    Ok(out)
+}
+
+fn probe_backend_health(target_port: u16) -> BackendHealthStatus {
+    let url = format!("http://127.0.0.1:{}/health", target_port);
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target_port);
     let timeout = Duration::from_secs(HEALTH_TIMEOUT_SECS);
 
@@ -81,7 +115,7 @@ fn check_backend_health(port: Option<u16>) -> BackendHealthStatus {
     let _ = stream.set_write_timeout(Some(timeout));
 
     let request = format!(
-        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: ColabAgentIDE-Desktop/2.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: ColabForge-Desktop/2.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
         target_port
     );
 
@@ -109,19 +143,47 @@ fn check_backend_health(port: Option<u16>) -> BackendHealthStatus {
         };
     }
 
-    let response_text = String::from_utf8_lossy(&raw_response);
-    let status_code = response_text
+    let header_end = match find_header_end(&raw_response) {
+        Some(idx) => idx,
+        None => {
+            return BackendHealthStatus {
+                healthy: false,
+                status_code: None,
+                service: None,
+                version: None,
+                url,
+                error: Some("Malformed HTTP health response: missing header terminator".to_string()),
+            };
+        }
+    };
+
+    let headers_text = String::from_utf8_lossy(&raw_response[..header_end]);
+    let status_code = headers_text
         .lines()
         .next()
         .and_then(|status_line| status_line.split_whitespace().nth(1))
         .and_then(|code_str| code_str.parse::<u16>().ok());
 
-    let body_str = response_text
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body.trim())
-        .unwrap_or("");
+    let raw_body = &raw_response[header_end + 4..];
+    let body_bytes = if is_chunked_transfer_encoding(&headers_text) {
+        match decode_chunked_body(raw_body) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                return BackendHealthStatus {
+                    healthy: false,
+                    status_code,
+                    service: None,
+                    version: None,
+                    url,
+                    error: Some(err),
+                };
+            }
+        }
+    } else {
+        raw_body.to_vec()
+    };
 
-    let parsed_json: Option<serde_json::Value> = serde_json::from_str(body_str).ok();
+    let parsed_json: Option<serde_json::Value> = serde_json::from_slice(&body_bytes).ok();
     let service = parsed_json
         .as_ref()
         .and_then(|v| v.get("service"))
@@ -158,15 +220,49 @@ fn check_backend_health(port: Option<u16>) -> BackendHealthStatus {
     }
 }
 
+/// Performs a strict localhost-only HTTP/1.1 GET /health probe against the configured FastAPI backend port.
+/// Only `DEFAULT_BACKEND_PORT` (8000) is permitted to prevent localhost port-scanning from the webview layer.
+#[tauri::command]
+async fn check_backend_health(port: Option<u16>) -> BackendHealthStatus {
+    let target_port = port.unwrap_or(DEFAULT_BACKEND_PORT);
+    let url = format!("http://127.0.0.1:{}/health", target_port);
+
+    if target_port != DEFAULT_BACKEND_PORT {
+        return BackendHealthStatus {
+            healthy: false,
+            status_code: None,
+            service: None,
+            version: None,
+            url,
+            error: Some(format!(
+                "Refusing non-default port {}; only configured backend port {} is permitted.",
+                target_port, DEFAULT_BACKEND_PORT
+            )),
+        };
+    }
+
+    match tauri::async_runtime::spawn_blocking(move || probe_backend_health(target_port)).await {
+        Ok(status) => status,
+        Err(err) => BackendHealthStatus {
+            healthy: false,
+            status_code: None,
+            service: None,
+            version: None,
+            url,
+            error: Some(format!("Health check task failed: {}", err)),
+        },
+    }
+}
+
 #[tauri::command]
 fn get_desktop_metadata() -> DesktopMetadata {
     DesktopMetadata {
-        product_name: "Colab Agent IDE".to_string(),
+        product_name: "ColabForge".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
         backend_health_url: format!("http://127.0.0.1:{}/health", DEFAULT_BACKEND_PORT),
         auth_proxy_url: resolved_auth_proxy_url(),
-        deep_link_callback_uri: DEEP_LINK_CALLBACK_URI.to_string(),
+        auth_callback_mode: AUTH_CALLBACK_MODE.to_string(),
     }
 }
 
@@ -175,7 +271,7 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             if let Some(main_window) = app.get_webview_window("main") {
-                let _ = main_window.set_title("Colab Agent IDE v2.0");
+                let _ = main_window.set_title("ColabForge");
                 let _ = main_window.show();
                 let _ = main_window.set_focus();
             }
@@ -186,5 +282,5 @@ pub fn run() {
             get_desktop_metadata
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Colab Agent IDE desktop application");
+        .expect("error while running ColabForge desktop application");
 }

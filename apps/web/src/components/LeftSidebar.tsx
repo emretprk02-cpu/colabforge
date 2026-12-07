@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   AlertCircle,
   BookOpen,
@@ -83,6 +83,13 @@ export function LeftSidebar({
     useState<ModelCategoryFilter>("all");
   const [pendingDeployModel, setPendingDeployModel] =
     useState<ModelCatalogEntry | null>(null);
+
+  const handleCloseDeployDialog = useCallback(() => {
+    setPendingDeployModel(null);
+  }, []);
+
+  const isRuntimeRunning =
+    runtime?.state === "running" || runtime?.state === "warning_25m";
 
   const filteredNotebooks = useMemo(() => {
     const q = notebookQuery.trim().toLowerCase();
@@ -371,13 +378,26 @@ export function LeftSidebar({
                 return (
                   <div
                     key={model.id}
+                    role="button"
+                    tabIndex={model.compatible ? 0 : -1}
+                    aria-disabled={!model.compatible}
                     onClick={() => {
                       if (model.compatible) {
                         setSelectedModelId(model.id);
                       }
                     }}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (
+                        model.compatible &&
+                        (e.key === "Enter" || e.key === " ")
+                      ) {
+                        e.preventDefault();
+                        setSelectedModelId(model.id);
+                      }
+                    }}
                     className={cn(
-                      "rounded-lg border p-2.5 transition",
+                      "rounded-lg border p-2.5 transition focus:outline-none focus:ring-2 focus:ring-sky-500/50",
                       !model.compatible
                         ? "cursor-not-allowed border-transparent bg-white/[0.015] opacity-60"
                         : isSelected
@@ -476,6 +496,7 @@ export function LeftSidebar({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (!isRuntimeRunning) return;
                             if (rememberedStorageTarget) {
                               onDeployModel(
                                 model.id,
@@ -486,7 +507,12 @@ export function LeftSidebar({
                               setPendingDeployModel(model);
                             }
                           }}
-                          disabled={deployingModelId !== null}
+                          disabled={!isRuntimeRunning || deployingModelId !== null}
+                          title={
+                            !isRuntimeRunning
+                              ? "Model başlatmak için önce GPU oturumu başlatın"
+                              : undefined
+                          }
                           className={cn(
                             "flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50",
                             isDeployed
@@ -522,7 +548,7 @@ export function LeftSidebar({
 
       <DeployStorageDialog
         model={pendingDeployModel}
-        onClose={() => setPendingDeployModel(null)}
+        onClose={handleCloseDeployDialog}
         onConfirm={(storageTarget, rememberForSession) => {
           const targetModel = pendingDeployModel;
           setPendingDeployModel(null);

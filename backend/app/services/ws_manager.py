@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
+from typing import Any, Callable, Coroutine, Optional
 
 from fastapi import WebSocket
 from pydantic import BaseModel
@@ -20,6 +20,7 @@ class WebSocketManager:
         self._pending_approvals: dict[
             tuple[str, str], asyncio.Future[ToolApprovalResponseEvent]
         ] = {}
+        self._active_turns: dict[str, asyncio.Task[None]] = {}
         self._lock = asyncio.Lock()
 
     async def connect(self, session_id: str, websocket: WebSocket) -> None:
@@ -96,6 +97,62 @@ class WebSocketManager:
         future = self._pending_approvals.pop((session_id, request_id), None)
         if future is not None and not future.done():
             future.cancel()
+
+    def cancel_session_approvals(self, session_id: str) -> int:
+        """Cancel and remove all pending tool-approval futures for `session_id`."""
+        cancelled = 0
+        keys = [key for key in self._pending_approvals if key[0] == session_id]
+        for key in keys:
+            future = self._pending_approvals.pop(key, None)
+            if future is not None and not future.done():
+                future.cancel()
+                cancelled += 1
+        return cancelled
+
+    async def close_session_connections(
+        self,
+        session_id: str,
+        *,
+        code: int = 4401,
+        reason: str = "Session ended",
+    ) -> int:
+        """Cancel pending approvals and close all active WebSockets for `session_id`."""
+        self.cancel_session_approvals(session_id)
+        async with self._lock:
+            sockets = list(self._connections.pop(session_id, set()))
+            turn_task = self._active_turns.pop(session_id, None)
+
+        if turn_task is not None and not turn_task.done():
+            turn_task.cancel()
+
+        closed = 0
+        for ws in sockets:
+            try:
+                await ws.close(code=code, reason=reason)
+                closed += 1
+            except Exception as exc:
+                logger.debug("Ignoring error closing WebSocket for session %s: %s", session_id, exc)
+        return closed
+
+    async def start_session_turn(
+        self,
+        session_id: str,
+        coro_factory: Callable[[], Coroutine[Any, Any, None]],
+    ) -> Optional[asyncio.Task[None]]:
+        """Start and register an active agent turn task for `session_id` if none is running."""
+        async with self._lock:
+            existing = self._active_turns.get(session_id)
+            if existing is not None and not existing.done():
+                return None
+            task = asyncio.create_task(coro_factory())
+            self._active_turns[session_id] = task
+            task.add_done_callback(lambda t: self.clear_turn(session_id, t))
+            return task
+
+    def clear_turn(self, session_id: str, task: asyncio.Task[None]) -> None:
+        """Remove the registered turn task for `session_id` if it matches `task`."""
+        if self._active_turns.get(session_id) is task:
+            self._active_turns.pop(session_id, None)
 
     def active_connection_count(self) -> int:
         return sum(len(sockets) for sockets in self._connections.values())

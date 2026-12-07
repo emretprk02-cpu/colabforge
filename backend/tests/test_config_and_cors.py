@@ -125,3 +125,57 @@ def test_fastapi_lifespan_initializes_and_closes_shared_http_client() -> None:
 
     assert get_shared_http_client() is None
     assert active_http.is_closed is True
+
+
+def test_session_secret_key_rejects_weak_and_whitespace() -> None:
+    for weak_key in (
+        "                ",
+        "replace-with-session-secret-key",
+        "changeme-1234567890",
+        "secret-1234567890",
+        "password-1234567890",
+        "aaaaaaaaaaaaaaaa",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(session_secret_key=weak_key)
+
+    valid = Settings(session_secret_key="v9K!mP2xQ8zL4nR7wT1yB6cF3hJ5dN0s")
+    assert len(valid.session_secret_key) == 32
+
+
+def test_origins_and_cookie_domain_strict_validation() -> None:
+    valid = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000,http://127.0.0.1:3000,tauri://localhost,http://tauri.localhost",
+        cookie_domain="  example.com  ",
+    )
+    assert valid.allowed_origins == [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "tauri://localhost",
+        "http://tauri.localhost",
+    ]
+    assert valid.cookie_domain == "example.com"
+
+    for bad_origin in (
+        "http://user@localhost:3000",
+        "http://localhost:3000/path",
+        "http://localhost:3000?a=1",
+        "http://localhost:3000#frag",
+        "ftp://localhost:3000",
+        "http://",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(allowed_origins=bad_origin)
+        with pytest.raises(ValidationError):
+            Settings(frontend_origin=bad_origin)
+
+    for bad_domain in (
+        "http://localhost",
+        "localhost/path",
+        "localhost:8000",
+        "bad\ndomain",
+        "bad domain",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(cookie_domain=bad_domain)

@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef } from "react";
-import { getWsAgentUrl } from "@/lib/api";
+import { useRouter } from "next/navigation";
+import { getWsAgentUrl, refreshAuthToken } from "@/lib/api";
 import { useIdeStore } from "@/store/ideStore";
 import type {
   AutonomyMode,
@@ -33,10 +34,12 @@ export interface AgentSocketControls {
 const MAX_RECONNECT_DELAY_MS = 15000;
 
 export function useAgentSocket(enabled: boolean): AgentSocketControls {
+  const router = useRouter();
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAttemptRef = useRef<number>(0);
   const manualCloseRef = useRef<boolean>(false);
+  const authRetryAttemptedRef = useRef<boolean>(false);
 
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -109,46 +112,80 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
     manualCloseRef.current = false;
     useIdeStore.getState().setWsStatus("connecting");
 
+    const failAuthAndRedirect = (reason: string) => {
+      manualCloseRef.current = true;
+      clearReconnectTimer();
+      const store = useIdeStore.getState();
+      store.finalizeInterruptedStream();
+      store.handleWsError({
+        type: "error",
+        code: "WS_UNAUTHORIZED",
+        message:
+          reason ||
+          "WebSocket oturum yetkisi reddedildi. Lütfen yeniden giriş yapın.",
+        recoverable: false,
+      });
+      store.resetSessionState();
+      router.replace("/login");
+    };
+
     try {
       const socket = new WebSocket(url);
       wsRef.current = socket;
 
       socket.onopen = () => {
+        if (wsRef.current !== socket) return;
         reconnectAttemptRef.current = 0;
+        authRetryAttemptedRef.current = false;
         useIdeStore.getState().setWsStatus("connected");
       };
 
       socket.onmessage = (event: MessageEvent<string>) => {
+        if (wsRef.current !== socket) return;
         if (typeof event.data === "string") {
           dispatchServerEvent(event.data);
         }
       };
 
       socket.onerror = () => {
-        useIdeStore.getState().setWsStatus("error");
+        if (wsRef.current !== socket) return;
+        const store = useIdeStore.getState();
+        store.setWsStatus("error");
+        store.finalizeInterruptedStream();
       };
 
       socket.onclose = (closeEvent) => {
-        if (wsRef.current === socket) {
-          wsRef.current = null;
-        }
-        useIdeStore.getState().setWsStatus("disconnected");
+        if (wsRef.current !== socket) return;
+        wsRef.current = null;
+        const store = useIdeStore.getState();
+        store.setWsStatus("disconnected");
+        store.finalizeInterruptedStream();
 
-        // Do not aggressively reconnect if closed explicitly or unauthorized (1008/4401)
+        // Do not aggressively reconnect if closed explicitly or unauthorized (1008/4401/4001)
         const isAuthClose =
           closeEvent.code === 1008 ||
           closeEvent.code === 4401 ||
           closeEvent.code === 4001;
 
         if (isAuthClose) {
-          useIdeStore.getState().handleWsError({
-            type: "error",
-            code: "WS_UNAUTHORIZED",
-            message:
-              closeEvent.reason ||
-              "WebSocket oturum yetkisi reddedildi. Lütfen yeniden giriş yapın.",
-            recoverable: false,
-          });
+          if (!authRetryAttemptedRef.current && !manualCloseRef.current) {
+            authRetryAttemptedRef.current = true;
+            void refreshAuthToken()
+              .then((res) => {
+                if (manualCloseRef.current) return;
+                if (res.ok) {
+                  connect();
+                } else {
+                  failAuthAndRedirect(closeEvent.reason);
+                }
+              })
+              .catch(() => {
+                if (manualCloseRef.current) return;
+                failAuthAndRedirect(closeEvent.reason);
+              });
+            return;
+          }
+          failAuthAndRedirect(closeEvent.reason);
           return;
         }
 
@@ -166,16 +203,19 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
         }, delay);
       };
     } catch {
-      useIdeStore.getState().setWsStatus("error");
+      const store = useIdeStore.getState();
+      store.setWsStatus("error");
+      store.finalizeInterruptedStream();
     }
-  }, [clearReconnectTimer, dispatchServerEvent, enabled]);
+  }, [clearReconnectTimer, dispatchServerEvent, enabled, router]);
 
   useEffect(() => {
     if (!enabled) {
       manualCloseRef.current = true;
       clearReconnectTimer();
-      wsRef.current?.close(1000, "Disabled");
+      const prev = wsRef.current;
       wsRef.current = null;
+      prev?.close(1000, "Disabled");
       useIdeStore.getState().setWsStatus("disconnected");
       return;
     }
@@ -202,8 +242,12 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       return false;
     }
-    socket.send(JSON.stringify(payload));
-    return true;
+    try {
+      socket.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
   }, []);
 
   const sendPrompt = useCallback<AgentSocketControls["sendPrompt"]>(
@@ -266,9 +310,11 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
   const reconnect = useCallback(() => {
     manualCloseRef.current = true;
     clearReconnectTimer();
-    wsRef.current?.close(1000, "Manual reconnect");
+    const prev = wsRef.current;
     wsRef.current = null;
+    prev?.close(1000, "Manual reconnect");
     reconnectAttemptRef.current = 0;
+    authRetryAttemptedRef.current = false;
     manualCloseRef.current = false;
     connect();
   }, [clearReconnectTimer, connect]);

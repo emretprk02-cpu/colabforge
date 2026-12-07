@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 
@@ -19,6 +20,7 @@ from app.schemas.ws import (
 )
 from app.services.agent_engine import AgentEngine
 from app.services.colab_bridge import ColabBridge, get_colab_bridge
+from app.services.drive_service import ensure_valid_access_token
 from app.services.session_store import (
     SessionStore,
     extract_session_id_from_websocket,
@@ -36,8 +38,9 @@ _client_message_adapter: TypeAdapter[ClientWsMessage] = TypeAdapter(ClientWsMess
 def get_agent_engine(
     settings: Settings = Depends(get_settings),
     bridge: ColabBridge = Depends(get_colab_bridge),
+    store: SessionStore = Depends(get_session_store),
 ) -> AgentEngine:
-    return AgentEngine(settings=settings, colab_bridge=bridge)
+    return AgentEngine(settings=settings, colab_bridge=bridge, store=store)
 
 
 @router.websocket("/ws/agent")
@@ -81,15 +84,45 @@ async def agent_websocket(
             session.session_id,
             approval_request.request_id,
         )
-        await emit(approval_request)
         try:
-            return await future
+            await emit(approval_request)
+            return await asyncio.wait_for(future, timeout=300.0)
+        except asyncio.TimeoutError:
+            return ToolApprovalResponseEvent(
+                request_id=approval_request.request_id,
+                approved=False,
+                reason="Tool approval request timed out after 300 seconds.",
+            )
         finally:
             ws_manager.cancel_approval(session.session_id, approval_request.request_id)
 
     try:
         while True:
-            raw_payload = await websocket.receive_json()
+            try:
+                raw_payload = await websocket.receive_json()
+            except WebSocketDisconnect:
+                raise
+            except (json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+                current_session = store.get_session(session.session_id)
+                if current_session is None:
+                    await websocket.close(code=4401, reason="Session expired or revoked")
+                    return
+                await emit(
+                    WsErrorEvent(
+                        code="invalid_ws_payload",
+                        message=f"Malformed WebSocket JSON frame: {exc}",
+                        recoverable=True,
+                    )
+                )
+                continue
+
+            current_session = store.get_session(session.session_id)
+            if current_session is None:
+                await websocket.close(code=4401, reason="Session expired or revoked")
+                return
+            session = current_session
+            store.touch_session(session.session_id)
+
             try:
                 message = _client_message_adapter.validate_python(raw_payload)
             except ValidationError as exc:
@@ -123,8 +156,13 @@ async def agent_websocket(
 
                 if session.runtime_session_id:
                     try:
+                        token = await ensure_valid_access_token(
+                            session=session,
+                            settings=settings,
+                            store=store,
+                        )
                         await bridge.touch_activity_file(
-                            access_token=session.access_token,
+                            access_token=token,
                             runtime_session_id=session.runtime_session_id,
                             timestamp=now,
                             runtime_endpoint=session.runtime_endpoint,
@@ -149,16 +187,29 @@ async def agent_websocket(
                 continue
 
             if isinstance(message, UserPromptEvent):
-                task = asyncio.create_task(
-                    engine.run_prompt(
-                        session=session,
-                        prompt_event=message,
+                started_task = await ws_manager.start_session_turn(
+                    session.session_id,
+                    lambda msg=message, sess=session: engine.run_prompt(
+                        session=sess,
+                        prompt_event=msg,
                         emit=emit,
                         request_approval=request_approval,
-                    )
+                    ),
                 )
-                active_tasks.add(task)
-                task.add_done_callback(active_tasks.discard)
+                if started_task is None:
+                    await emit(
+                        WsErrorEvent(
+                            code="agent_turn_in_progress",
+                            message=(
+                                "An agent turn is already running for this session. "
+                                "Please wait for it to finish before sending another prompt."
+                            ),
+                            recoverable=True,
+                        )
+                    )
+                    continue
+                active_tasks.add(started_task)
+                started_task.add_done_callback(active_tasks.discard)
 
     except WebSocketDisconnect:
         logger.debug("WebSocket disconnected for session %s", session.session_id)
@@ -166,4 +217,7 @@ async def agent_websocket(
         for task in list(active_tasks):
             if not task.done():
                 task.cancel()
+        if active_tasks:
+            await asyncio.gather(*list(active_tasks), return_exceptions=True)
+        ws_manager.cancel_session_approvals(session.session_id)
         await ws_manager.disconnect(session.session_id, websocket)

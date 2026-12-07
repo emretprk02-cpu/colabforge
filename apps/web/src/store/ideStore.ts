@@ -170,7 +170,7 @@ interface IdeState {
   setRuntimeBusy: (busy: boolean) => void;
   setRuntimeError: (error: string | null) => void;
   setExtendingTime: (extending: boolean) => void;
-  tickCountdown: () => void;
+  tickCountdown: (elapsedSeconds?: number) => void;
   applyHeartbeatReset: (
     lastActivityTs: number,
     idleSeconds: number,
@@ -217,12 +217,44 @@ interface IdeState {
   handleRuntimeAutoClosed: (ev: RuntimeAutoClosedEvent) => void;
   handleRuntimeMetrics: (ev: RuntimeMetricsEvent) => void;
   handleWsError: (ev: WsErrorEvent) => void;
+  finalizeInterruptedStream: () => void;
 
   resetSessionState: () => void;
 }
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function finalizeInterruptedState(state: IdeState): Pick<
+  IdeState,
+  "messages" | "liveExecutions" | "pendingApprovals"
+> {
+  const hasIncompleteMessages = state.messages.some(
+    (m) => m.role === "assistant" && (!m.done || m.is_thinking)
+  );
+  const hasRunningExecutions = state.liveExecutions.some(
+    (e) => e.status === "running"
+  );
+
+  const messages = hasIncompleteMessages
+    ? state.messages.map((m) =>
+        m.role === "assistant" && (!m.done || m.is_thinking)
+          ? { ...m, done: true, is_thinking: false }
+          : m
+      )
+    : state.messages;
+
+  const liveExecutions = hasRunningExecutions
+    ? state.liveExecutions.map((e) =>
+        e.status === "running" ? { ...e, status: "error" as const } : e
+      )
+    : state.liveExecutions;
+
+  const pendingApprovals =
+    state.pendingApprovals.length > 0 ? [] : state.pendingApprovals;
+
+  return { messages, liveExecutions, pendingApprovals };
 }
 
 export const useIdeStore = create<IdeState>((set) => ({
@@ -284,7 +316,9 @@ export const useIdeStore = create<IdeState>((set) => ({
   setActiveNotebook: (activeNotebook) =>
     set({
       activeNotebook,
-      activeCellId: activeNotebook?.cells[0]?.id ?? null,
+      activeCellId: activeNotebook?.cells[0]
+        ? activeNotebook.cells[0].id || "0"
+        : null,
     }),
   setNotebookContentLoading: (notebookContentLoading) =>
     set({ notebookContentLoading }),
@@ -295,18 +329,29 @@ export const useIdeStore = create<IdeState>((set) => ({
   setRuntime: (runtime) =>
     set((state) => {
       const nextSelectedModel =
-        runtime?.active_model_id ?? state.selectedModelId;
+        state.selectedModelId !== null
+          ? state.selectedModelId
+          : runtime?.active_model_id ?? null;
       const shouldShowWarning =
-        runtime?.warning_active || runtime?.state === "warning_25m";
+        Boolean(runtime?.warning_active) || runtime?.state === "warning_25m";
       const nextIdleWarning = shouldShowWarning
-        ? state.idleWarning ?? {
-            type: "idle_warning_25m",
-            idle_seconds: runtime?.idle_seconds ?? 1500,
-            remaining_seconds: runtime?.remaining_seconds ?? 300,
-            message:
-              runtime?.message ??
-              "Oturum 25 dakikadır boşta. GPU otomatik kapatılmadan önce süreyi uzatabilirsiniz.",
-          }
+        ? state.idleWarning
+          ? {
+              ...state.idleWarning,
+              idle_seconds:
+                runtime?.idle_seconds ?? state.idleWarning.idle_seconds,
+              remaining_seconds:
+                runtime?.remaining_seconds ??
+                state.idleWarning.remaining_seconds,
+            }
+          : {
+              type: "idle_warning_25m" as const,
+              idle_seconds: runtime?.idle_seconds ?? 1500,
+              remaining_seconds: runtime?.remaining_seconds ?? 300,
+              message:
+                runtime?.message ??
+                "Oturum 25 dakikadır boşta. GPU otomatik kapatılmadan önce süreyi uzatabilirsiniz.",
+            }
         : null;
 
       return {
@@ -323,17 +368,21 @@ export const useIdeStore = create<IdeState>((set) => ({
   setRuntimeError: (runtimeError) => set({ runtimeError }),
   setExtendingTime: (extendingTime) => set({ extendingTime }),
 
-  tickCountdown: () =>
+  tickCountdown: (elapsedSeconds = 1) =>
     set((state) => {
-      if (!state.runtime) return state;
+      const delta = Math.floor(elapsedSeconds);
+      if (delta <= 0 || !state.runtime) return state;
       if (
         state.runtime.state !== "running" &&
         state.runtime.state !== "warning_25m"
       ) {
         return state;
       }
-      const nextRemaining = Math.max(0, state.runtime.remaining_seconds - 1);
-      const nextIdle = state.runtime.idle_seconds + 1;
+      const nextRemaining = Math.max(
+        0,
+        state.runtime.remaining_seconds - delta
+      );
+      const nextIdle = state.runtime.idle_seconds + delta;
       return {
         runtime: {
           ...state.runtime,
@@ -739,7 +788,7 @@ export const useIdeStore = create<IdeState>((set) => ({
         const updated = [...state.messages];
         const prev = updated[idx];
         const nextContent =
-          ev.done && ev.full_text !== null
+          ev.done && ev.full_text != null
             ? ev.full_text
             : prev.content + ev.delta;
 
@@ -761,7 +810,7 @@ export const useIdeStore = create<IdeState>((set) => ({
             id: makeId("msg_asst"),
             role: "assistant",
             turn_id: ev.turn_id,
-            content: ev.done && ev.full_text !== null ? ev.full_text : ev.delta,
+            content: ev.done && ev.full_text != null ? ev.full_text : ev.delta,
             thinking_text: "",
             is_thinking: false,
             thinking_duration_ms: null,
@@ -801,6 +850,7 @@ export const useIdeStore = create<IdeState>((set) => ({
 
   handleRuntimeAutoClosed: (ev) =>
     set((state) => ({
+      ...finalizeInterruptedState(state),
       idleWarning: null,
       autoClosedNotice: ev,
       runtime: state.runtime
@@ -843,17 +893,51 @@ export const useIdeStore = create<IdeState>((set) => ({
             }
           : existingGpu ?? null;
 
-      return {
-        runtime: state.runtime
+      const warningActive =
+        ev.remaining_seconds <= 300 && ev.idle_seconds >= 1500;
+      const nextIdleWarning = warningActive
+        ? state.idleWarning
           ? {
-              ...state.runtime,
-              gpu: updatedGpu,
+              ...state.idleWarning,
               idle_seconds: ev.idle_seconds,
               remaining_seconds: ev.remaining_seconds,
             }
           : {
+              type: "idle_warning_25m" as const,
+              idle_seconds: ev.idle_seconds,
+              remaining_seconds: ev.remaining_seconds,
+              message:
+                state.runtime?.message ??
+                "Oturum 25 dakikadır boşta. GPU otomatik kapatılmadan önce süreyi uzatabilirsiniz.",
+            }
+        : null;
+
+      const nextRuntimeState = state.runtime
+        ? warningActive && state.runtime.state === "running"
+          ? ("warning_25m" as const)
+          : !warningActive && state.runtime.state === "warning_25m"
+            ? ("running" as const)
+            : state.runtime.state
+        : ev.gpu_name
+          ? warningActive
+            ? ("warning_25m" as const)
+            : ("running" as const)
+          : ("disconnected" as const);
+
+      return {
+        idleWarning: nextIdleWarning,
+        runtime: state.runtime
+          ? {
+              ...state.runtime,
+              state: nextRuntimeState,
+              gpu: updatedGpu,
+              idle_seconds: ev.idle_seconds,
+              remaining_seconds: ev.remaining_seconds,
+              warning_active: warningActive,
+            }
+          : {
               session_id: null,
-              state: ev.gpu_name ? "running" : "disconnected",
+              state: nextRuntimeState,
               gpu: updatedGpu,
               system_ram_total_gb: null,
               active_model_id: null,
@@ -861,7 +945,7 @@ export const useIdeStore = create<IdeState>((set) => ({
               llama_server_url: "",
               idle_seconds: ev.idle_seconds,
               remaining_seconds: ev.remaining_seconds,
-              warning_active: ev.remaining_seconds <= 300 && ev.idle_seconds >= 1500,
+              warning_active: warningActive,
               last_activity_ts: Math.floor(Date.now() / 1000),
               message: null,
             },
@@ -870,6 +954,7 @@ export const useIdeStore = create<IdeState>((set) => ({
 
   handleWsError: (ev) =>
     set((state) => ({
+      ...finalizeInterruptedState(state),
       wsLastError: ev,
       terminalEntries: [
         ...state.terminalEntries.slice(-299),
@@ -883,33 +968,51 @@ export const useIdeStore = create<IdeState>((set) => ({
       ],
     })),
 
+  finalizeInterruptedStream: () =>
+    set((state) => finalizeInterruptedState(state)),
+
   resetSessionState: () =>
     set({
       user: null,
+      authLoading: false,
+      authError: null,
       notebooks: [],
+      notebooksLoading: false,
+      notebooksError: null,
       activeNotebook: null,
+      notebookContentLoading: false,
+      notebookContentError: null,
       activeCellId: null,
       runtime: null,
       runtimeSpecs: [],
       runtimeSpecsLoading: false,
       selectedAccelerator: null,
       selectedShape: null,
+      runtimeBusy: false,
+      runtimeError: null,
+      extendingTime: false,
       idleWarning: null,
       autoClosedNotice: null,
       modelsCatalog: null,
+      modelsLoading: false,
+      modelsError: null,
       deployingModelId: null,
       deployingStorageTarget: null,
       rememberedStorageTarget: null,
       deployMessage: null,
       selectedModelId: null,
-      messages: [],
-      pendingApprovals: [],
-      resolvedApprovals: {},
+      wsStatus: "disconnected",
+      wsLastError: null,
+      activeCenterTab: "cells",
+      splitTerminalOpen: true,
       liveExecutions: [],
       terminalEntries: [],
       diffs: [],
       activeDiffId: null,
-      wsStatus: "disconnected",
-      wsLastError: null,
+      thinkingMode: true,
+      autonomyMode: "approved",
+      messages: [],
+      pendingApprovals: [],
+      resolvedApprovals: {},
     }),
 }));

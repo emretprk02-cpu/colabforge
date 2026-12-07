@@ -7,7 +7,13 @@ import {
   REQUIRED_GOOGLE_SCOPES,
   handleRequest,
 } from "../dist/src/index.js";
-import { detectStoreBackendKind, resetWarmReplayCache } from "../dist/src/store.js";
+import {
+  MAX_WARM_CONSUMED_JTIS,
+  detectStoreBackendKind,
+  issueProxyStateToken,
+  redeemProxyStateToken,
+  resetWarmReplayCache,
+} from "../dist/src/store.js";
 import { buildVercelEnv, forwardToAuthProxy } from "../dist/src/vercel-adapter.js";
 import { GET as vercelHealthGet } from "../dist/api/health.js";
 
@@ -52,6 +58,10 @@ describe("Centralized Auth Proxy (/apps/auth-proxy — Cloudflare Workers KV)", 
     );
     assert.equal(resp.status, 200);
     assert.equal(resp.headers.get("cache-control"), "no-store");
+    assert.equal(
+      resp.headers.get("strict-transport-security"),
+      "max-age=63072000; includeSubDomains"
+    );
     const body = await resp.json();
     assert.deepEqual(body, { ok: true, service: "colab-agent-auth-proxy" });
   });
@@ -762,5 +772,169 @@ describe("Vercel Serverless Zero-DB Stateless AES-256-GCM Cold-Start Flow", () =
       upstashEnv
     );
     assert.equal(replayResp.status, 400);
+  });
+
+  it("redirects ?error=access_denied back to validated redirect_uri, does not fabricate missing scope, and canonicalizes exchange redirect_uri", async () => {
+    const env = makeEnv();
+    const verifier = generateRandomToken(48);
+    const challenge = await computeS256CodeChallenge(verifier);
+    const clientState = "client-error-state-42";
+    const localCallback = "http://localhost:8000/auth/callback";
+    const t0 = 1_760_000_000_000;
+
+    // 1. Start login and receive Google ?error=access_denied with valid state
+    const loginUrl = new URL("https://auth.colab-agent.workers.dev/auth/login");
+    loginUrl.searchParams.set("redirect_uri", localCallback);
+    loginUrl.searchParams.set("code_challenge", challenge);
+    loginUrl.searchParams.set("state", clientState);
+    const loginResp = await handleRequest(new Request(loginUrl.toString()), env, {
+      now: () => t0,
+    });
+    assert.equal(loginResp.status, 302);
+    assert.equal(
+      loginResp.headers.get("strict-transport-security"),
+      "max-age=63072000; includeSubDomains"
+    );
+    const proxyState = new URL(loginResp.headers.get("location")).searchParams.get("state");
+
+    const errorCallbackResp = await handleRequest(
+      new Request(
+        `https://auth.colab-agent.workers.dev/auth/google/callback?error=access_denied&state=${encodeURIComponent(proxyState)}`
+      ),
+      env,
+      { now: () => t0 + 1_000 }
+    );
+    assert.equal(errorCallbackResp.status, 302);
+    const errLoc = new URL(errorCallbackResp.headers.get("location"));
+    assert.equal(`${errLoc.origin}${errLoc.pathname}`, localCallback);
+    assert.equal(errLoc.searchParams.get("error"), "access_denied");
+    assert.equal(errLoc.searchParams.get("state"), clientState);
+
+    // proxyState was consumed on error redirect -> replay returns safe JSON 400
+    const replayErrorResp = await handleRequest(
+      new Request(
+        `https://auth.colab-agent.workers.dev/auth/google/callback?error=access_denied&state=${encodeURIComponent(proxyState)}`
+      ),
+      env,
+      { now: () => t0 + 2_000 }
+    );
+    assert.equal(replayErrorResp.status, 400);
+    assert.equal((await replayErrorResp.json()).error, "google_oauth_error");
+
+    // 2. Missing state on ?error=access_denied returns safe JSON 400
+    const noStateErrResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/google/callback?error=access_denied"),
+      env,
+      { now: () => t0 + 2_000 }
+    );
+    assert.equal(noStateErrResp.status, 400);
+    assert.equal((await noStateErrResp.json()).error, "google_oauth_error");
+
+    // 3. Exchange canonicalizes uppercase hostname and preserves empty scope (no fabrication)
+    const login2 = await handleRequest(new Request(loginUrl.toString()), env, {
+      now: () => t0 + 3_000,
+    });
+    const proxyState2 = new URL(login2.headers.get("location")).searchParams.get("state");
+    const stubNoScopeFetch = async () =>
+      new Response(
+        JSON.stringify({
+          access_token: "ya29.no-scope-token",
+          refresh_token: "1//no-scope-refresh",
+          expires_in: 3600,
+          token_type: "Bearer",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    const cb2 = await handleRequest(
+      new Request(
+        `https://auth.colab-agent.workers.dev/auth/google/callback?code=c-noscope&state=${encodeURIComponent(proxyState2)}`
+      ),
+      env,
+      { fetchFn: stubNoScopeFetch, now: () => t0 + 4_000 }
+    );
+    const exCode2 = new URL(cb2.headers.get("location")).searchParams.get("exchange_code");
+
+    const exchangeCanonicalResp = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: exCode2,
+          code_verifier: verifier,
+          redirect_uri: "HTTP://LOCALHOST:8000/auth/callback",
+        }),
+      }),
+      env,
+      { now: () => t0 + 5_000 }
+    );
+    assert.equal(exchangeCanonicalResp.status, 200);
+    const exBody = await exchangeCanonicalResp.json();
+    assert.equal(exBody.scope, "");
+  });
+
+  it("routes VERCEL_ENV=preview callbacks via VERCEL_URL and enforces strict 43-char PKCE & key length", async () => {
+    const previewEnv = buildVercelEnv({
+      VERCEL_ENV: "preview",
+      VERCEL_PROJECT_PRODUCTION_URL: "prod-auth.vercel.app",
+      VERCEL_URL: "preview-branch-123.vercel.app",
+      GOOGLE_CLIENT_ID: "cid",
+      GOOGLE_CLIENT_SECRET: "csecret-at-least-16-bytes",
+    });
+    assert.equal(
+      previewEnv.PUBLIC_CALLBACK_URL,
+      "https://preview-branch-123.vercel.app/auth/google/callback"
+    );
+
+    const prodEnv = buildVercelEnv({
+      VERCEL_ENV: "production",
+      VERCEL_PROJECT_PRODUCTION_URL: "prod-auth.vercel.app",
+      VERCEL_URL: "preview-branch-123.vercel.app",
+      GOOGLE_CLIENT_ID: "cid",
+      GOOGLE_CLIENT_SECRET: "csecret-at-least-16-bytes",
+    });
+    assert.equal(
+      prodEnv.PUBLIC_CALLBACK_URL,
+      "https://prod-auth.vercel.app/auth/google/callback"
+    );
+
+    // Non-43-char PKCE challenge MUST be rejected
+    const badChallengeResp = await handleRequest(
+      new Request(
+        `https://auth.colab-agent.workers.dev/auth/login?redirect_uri=http%3A%2F%2Flocalhost%3A8000%2Fauth%2Fcallback&code_challenge=${"A".repeat(44)}&code_challenge_method=S256`
+      ),
+      makeEnv()
+    );
+    assert.equal(badChallengeResp.status, 400);
+
+    // Explicit AUTH_PROXY_ENCRYPTION_KEY shorter than 16 bytes MUST be rejected
+    await assert.rejects(
+      () =>
+        issueProxyStateToken(
+          { AUTH_PROXY_ENCRYPTION_KEY: "too-short" },
+          { redirect_uri: "http://localhost:8000/auth/callback", code_challenge: "A".repeat(43) }
+        ),
+      /at least 16 bytes/
+    );
+
+    // Warm replay cache caps at MAX_WARM_CONSUMED_JTIS with oldest-entry eviction
+    assert.equal(MAX_WARM_CONSUMED_JTIS, 10_000);
+    const fullCache = new Map();
+    const t0 = 1_760_000_000_000;
+    for (let i = 0; i < MAX_WARM_CONSUMED_JTIS; i += 1) {
+      fullCache.set(`old-jti-${i}`, t0 + 60_000);
+    }
+    const statelessEnv = { AUTH_PROXY_ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef" };
+    const tok = await issueProxyStateToken(
+      statelessEnv,
+      { redirect_uri: "http://localhost:8000/auth/callback", code_challenge: "A".repeat(43) },
+      { nowMs: t0 }
+    );
+    const redeemed = await redeemProxyStateToken(statelessEnv, tok, {
+      nowMs: t0 + 1_000,
+      replayCache: fullCache,
+    });
+    assert.ok(redeemed);
+    assert.equal(fullCache.size, MAX_WARM_CONSUMED_JTIS);
+    assert.equal(fullCache.has("old-jti-0"), false);
   });
 });

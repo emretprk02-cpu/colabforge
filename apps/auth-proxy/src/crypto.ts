@@ -1,4 +1,4 @@
-const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
+const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
 const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const ENVELOPE_VERSION = "v1";

@@ -31,6 +31,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+$script:DEFAULT_AUTH_PROXY_URL = "https://auth-proxy-steel.vercel.app"
+
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BackendDir = Join-Path $RootDir "backend"
 $WebDir = Join-Path $RootDir "apps\web"
@@ -47,6 +49,19 @@ function Write-Warn([string]$Message) {
     Write-Host "[colab-agent-ide] WARNING: $Message" -ForegroundColor Yellow
 }
 
+function Invoke-NativeSilent([string]$ExePath, [string[]]$ArgList) {
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $ExePath @ArgList 2>$null | Out-Null
+        return $LASTEXITCODE
+    } catch {
+        return 1
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+}
+
 function New-UrlSafeRandomSecret([int]$ByteLength = 36) {
     $bytes = New-Object byte[] $ByteLength
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -58,41 +73,57 @@ function New-UrlSafeRandomSecret([int]$ByteLength = 36) {
     return [Convert]::ToBase64String($bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=')
 }
 
+function Update-EnvContentSecretsAndProxy(
+    [string]$Content,
+    [string]$SessionSecret,
+    [string]$WatchdogSecret
+) {
+    $updated = [regex]::Replace(
+        $Content,
+        '(?m)^SESSION_SECRET_KEY=(?:["'']?)replace-with-[^\r\n]*(\r?)$',
+        "SESSION_SECRET_KEY=$SessionSecret`$1"
+    )
+    $updated = [regex]::Replace(
+        $updated,
+        '(?m)^WATCHDOG_SHARED_SECRET=(?:["'']?)replace-with-[^\r\n]*(\r?)$',
+        "WATCHDOG_SHARED_SECRET=$WatchdogSecret`$1"
+    )
+    $updated = [regex]::Replace(
+        $updated,
+        '(?m)^AUTH_PROXY_URL=(?:["'']?)https://auth\.colab-agent\.workers\.dev/?(?:["'']?)[ \t]*(\r?)$',
+        "AUTH_PROXY_URL=$script:DEFAULT_AUTH_PROXY_URL`$1"
+    )
+    return $updated
+}
+
 function Initialize-EnvSecrets(
     [string]$TargetEnvPath,
     [string]$TemplatePath,
     [string]$SessionSecret,
     [string]$WatchdogSecret
 ) {
-    $content = Get-Content -Path $TemplatePath -Raw -Encoding UTF8
-    $content = [regex]::Replace(
-        $content,
-        '(?m)^SESSION_SECRET_KEY=replace-with-.*$',
-        "SESSION_SECRET_KEY=$SessionSecret"
-    )
-    $content = [regex]::Replace(
-        $content,
-        '(?m)^WATCHDOG_SHARED_SECRET=replace-with-.*$',
-        "WATCHDOG_SHARED_SECRET=$WatchdogSecret"
-    )
+    $content = Get-Content -LiteralPath $TemplatePath -Raw -Encoding UTF8
+    $content = Update-EnvContentSecretsAndProxy -Content $content -SessionSecret $SessionSecret -WatchdogSecret $WatchdogSecret
     [System.IO.File]::WriteAllText($TargetEnvPath, $content, [System.Text.UTF8Encoding]::new($false))
 }
 
 function Import-DotEnv([string]$FilePath) {
-    if (-not (Test-Path $FilePath)) { return }
-    foreach ($line in Get-Content -Path $FilePath -Encoding UTF8) {
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return }
+    foreach ($line in (Get-Content -LiteralPath $FilePath -Encoding UTF8)) {
         $trimmed = $line.Trim()
         if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
         $idx = $trimmed.IndexOf("=")
         if ($idx -lt 1) { continue }
         $key = $trimmed.Substring(0, $idx).Trim()
+        if ($key -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
         $val = $trimmed.Substring($idx + 1).Trim()
-        if (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'"))) {
-            if ($val.Length -ge 2) {
-                $val = $val.Substring(1, $val.Length - 2)
-            }
+        if (($val.Length -ge 2) -and (
+            ($val.StartsWith('"') -and $val.EndsWith('"') -and ($val.IndexOf('"', 1) -eq ($val.Length - 1))) -or
+            ($val.StartsWith("'") -and $val.EndsWith("'") -and ($val.IndexOf("'", 1) -eq ($val.Length - 1)))
+        )) {
+            $val = $val.Substring(1, $val.Length - 2)
         }
-        if ($key -and -not [Environment]::GetEnvironmentVariable($key, "Process")) {
+        if (-not [Environment]::GetEnvironmentVariable($key, "Process")) {
             [Environment]::SetEnvironmentVariable($key, $val, "Process")
         }
     }
@@ -113,51 +144,161 @@ function Test-PortInUse([int]$Port) {
     }
 }
 
-# 1. Auto-detect local Node.js directory if npm.cmd is not yet on PATH
-$NpmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
-if (-not $NpmCmd) {
-    $CandidateNodeDirs = @(
-        (Join-Path $env:LOCALAPPDATA "Programs\nodejs"),
-        "C:\Program Files\nodejs"
-    )
-    foreach ($dir in $CandidateNodeDirs) {
-        if ($dir -and (Test-Path (Join-Path $dir "npm.cmd"))) {
-            $env:PATH = "$dir;$env:PATH"
-            Write-Info "Detected local Node.js at $dir and prepended to PATH."
-            break
+function Test-ValidPythonExe([string]$ExePath) {
+    if ([string]::IsNullOrWhiteSpace($ExePath)) { return $false }
+    if ($ExePath -like "*\WindowsApps\*") { return $false }
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $false }
+    $code = Invoke-NativeSilent -ExePath $ExePath -ArgList @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)")
+    return ($code -eq 0)
+}
+
+function Find-ValidPythonExe {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($cmdName in @("python", "python3")) {
+        foreach ($cmd in @(Get-Command $cmdName -All -ErrorAction SilentlyContinue)) {
+            if ($cmd -and $cmd.Source) {
+                $candidates.Add($cmd.Source)
+            }
         }
     }
-    $NpmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $pyRoot = Join-Path $env:LOCALAPPDATA "Programs\Python"
+        foreach ($verDir in @("Python312", "Python312-arm64", "Python311", "Python311-arm64")) {
+            $candidates.Add((Join-Path $pyRoot "$verDir\python.exe"))
+        }
+    }
+    foreach ($cand in $candidates) {
+        if (Test-ValidPythonExe -ExePath $cand) {
+            return $cand
+        }
+    }
+    return $null
 }
+
+function Test-ValidNodeDirectory([string]$DirPath) {
+    if ([string]::IsNullOrWhiteSpace($DirPath)) { return $false }
+    $npmPath = Join-Path $DirPath "npm.cmd"
+    $nodePath = Join-Path $DirPath "node.exe"
+    if (-not (Test-Path -LiteralPath $npmPath -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $nodePath -PathType Leaf)) { return $false }
+
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $verRaw = (& $nodePath -v 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($verRaw)) {
+            return $false
+        }
+        if ($verRaw.Trim() -cmatch '^v(\d+)\.(\d+)\.(\d+)') {
+            $major = [int]$Matches[1]
+            $minor = [int]$Matches[2]
+            if ($major -gt 18) { return $true }
+            if ($major -eq 18 -and $minor -ge 18) { return $true }
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+}
+
+function Find-ValidNpmCmd {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($cmd in @(Get-Command npm.cmd -All -ErrorAction SilentlyContinue)) {
+        if ($cmd -and $cmd.Source) {
+            $candidates.Add($cmd.Source)
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $candidates.Add((Join-Path $env:LOCALAPPDATA "Programs\nodejs\npm.cmd"))
+    }
+    $candidates.Add("C:\Program Files\nodejs\npm.cmd")
+
+    foreach ($cand in $candidates) {
+        if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
+            $dir = Split-Path -Parent $cand
+            if (Test-ValidNodeDirectory -DirPath $dir) {
+                $pathEntries = $env:PATH -split ';'
+                if ($pathEntries -notcontains $dir) {
+                    $env:PATH = "$dir;$env:PATH"
+                    Write-Info "Detected Node.js at $dir and prepended to PATH."
+                }
+                return $cand
+            }
+        }
+    }
+    return $null
+}
+
+function Stop-ProcessTree([System.Diagnostics.Process]$ProcessObj) {
+    if ($null -eq $ProcessObj) { return }
+    try {
+        if ($ProcessObj.HasExited) { return }
+    } catch {
+        return
+    }
+    $taskkillExe = Join-Path $env:WINDIR "System32\taskkill.exe"
+    if (Test-Path -LiteralPath $taskkillExe -PathType Leaf) {
+        try {
+            Start-Process -FilePath $taskkillExe `
+                -ArgumentList @("/PID", "$($ProcessObj.Id)", "/T", "/F") `
+                -WindowStyle Hidden `
+                -Wait `
+                -ErrorAction SilentlyContinue | Out-Null
+        } catch {
+        }
+    }
+    try {
+        if (-not $ProcessObj.HasExited) {
+            Stop-Process -Id $ProcessObj.Id -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+    }
+}
+
+# 1. Auto-detect valid Node.js >= 18.18 directory (preferring npm.cmd)
+$NpmCmdPath = Find-ValidNpmCmd
 
 # 2. Ensure .env configuration exists with real cryptographic local secrets (Zero Client Secrets)
 $GeneratedSessionSecret = New-UrlSafeRandomSecret -ByteLength 36
 $GeneratedWatchdogSecret = New-UrlSafeRandomSecret -ByteLength 36
 
-if (-not (Test-Path $BackendEnv)) {
-    if (Test-Path $RootEnv) {
-        Copy-Item -Path $RootEnv -Destination $BackendEnv
+if (-not (Test-Path -LiteralPath $BackendEnv -PathType Leaf)) {
+    if (Test-Path -LiteralPath $RootEnv -PathType Leaf) {
+        Copy-Item -LiteralPath $RootEnv -Destination $BackendEnv -Force
         Write-Info "Copied root .env to backend/.env"
-    } elseif (Test-Path $BackendEnvExample) {
+    } elseif (Test-Path -LiteralPath $BackendEnvExample -PathType Leaf) {
         Initialize-EnvSecrets -TargetEnvPath $BackendEnv -TemplatePath $BackendEnvExample `
             -SessionSecret $GeneratedSessionSecret -WatchdogSecret $GeneratedWatchdogSecret
         Write-Info "Created backend/.env with freshly generated cryptographic SESSION_SECRET_KEY and WATCHDOG_SHARED_SECRET."
-    } elseif (Test-Path $RootEnvExample) {
+    } elseif (Test-Path -LiteralPath $RootEnvExample -PathType Leaf) {
         Initialize-EnvSecrets -TargetEnvPath $BackendEnv -TemplatePath $RootEnvExample `
             -SessionSecret $GeneratedSessionSecret -WatchdogSecret $GeneratedWatchdogSecret
         Write-Info "Created backend/.env from .env.example with freshly generated cryptographic secrets."
     }
 }
 
-if (-not (Test-Path $RootEnv) -and (Test-Path $RootEnvExample)) {
+if (-not (Test-Path -LiteralPath $RootEnv -PathType Leaf) -and (Test-Path -LiteralPath $RootEnvExample -PathType Leaf)) {
     Initialize-EnvSecrets -TargetEnvPath $RootEnv -TemplatePath $RootEnvExample `
         -SessionSecret $GeneratedSessionSecret -WatchdogSecret $GeneratedWatchdogSecret
     Write-Info "Created root .env with freshly generated cryptographic secrets."
 }
 
+foreach ($envFile in @($BackendEnv, $RootEnv)) {
+    if (Test-Path -LiteralPath $envFile -PathType Leaf) {
+        $raw = [System.IO.File]::ReadAllText($envFile, [System.Text.Encoding]::UTF8)
+        $migrated = Update-EnvContentSecretsAndProxy -Content $raw -SessionSecret $GeneratedSessionSecret -WatchdogSecret $GeneratedWatchdogSecret
+        if ($migrated -ne $raw) {
+            [System.IO.File]::WriteAllText($envFile, $migrated, [System.Text.UTF8Encoding]::new($false))
+            Write-Info "Updated placeholder secrets or legacy AUTH_PROXY_URL in $envFile."
+        }
+    }
+}
+
 if ($Docker) {
     Write-Info "Starting Colab Agent IDE via Docker Compose..."
-    Push-Location $RootDir
+    Push-Location -LiteralPath $RootDir
     try {
         docker compose up --build
     } finally {
@@ -170,18 +311,35 @@ if ($Docker) {
 Import-DotEnv $BackendEnv
 Import-DotEnv $RootEnv
 
-if (-not $env:AUTH_PROXY_URL) { $env:AUTH_PROXY_URL = "https://auth-proxy-steel.vercel.app" }
+if (-not $env:AUTH_PROXY_URL -or $env:AUTH_PROXY_URL -eq "https://auth.colab-agent.workers.dev") {
+    $env:AUTH_PROXY_URL = $script:DEFAULT_AUTH_PROXY_URL
+}
 $env:NEXT_PUBLIC_API_URL = "http://localhost:$BackendPort"
 $env:NEXT_PUBLIC_WS_URL = "ws://localhost:$BackendPort/ws/agent"
 $env:LOCAL_AUTH_CALLBACK_URL = "http://localhost:$BackendPort/auth/callback"
 $env:FRONTEND_ORIGIN = "http://localhost:$WebPort"
 
-$DefaultOrigins = "http://localhost:$WebPort,http://127.0.0.1:$WebPort,tauri://localhost,http://tauri.localhost"
-if (-not $env:ALLOWED_ORIGINS) {
-    $env:ALLOWED_ORIGINS = $DefaultOrigins
-} elseif (-not $env:ALLOWED_ORIGINS.Contains("http://localhost:$WebPort")) {
-    $env:ALLOWED_ORIGINS = "$($env:ALLOWED_ORIGINS),http://localhost:$WebPort,http://127.0.0.1:$WebPort"
+$requiredOrigins = @(
+    "http://localhost:$WebPort",
+    "http://127.0.0.1:$WebPort",
+    "tauri://localhost",
+    "http://tauri.localhost"
+)
+$originList = New-Object System.Collections.Generic.List[string]
+if ($env:ALLOWED_ORIGINS) {
+    foreach ($item in ($env:ALLOWED_ORIGINS -split ",")) {
+        $trimmed = $item.Trim()
+        if ($trimmed -and ($originList -notcontains $trimmed)) {
+            $originList.Add($trimmed)
+        }
+    }
 }
+foreach ($reqOrigin in $requiredOrigins) {
+    if ($originList -notcontains $reqOrigin) {
+        $originList.Add($reqOrigin)
+    }
+}
+$env:ALLOWED_ORIGINS = ($originList -join ",")
 
 # 3. Verify port availability before launching services
 if ($BackendPort -eq $WebPort) {
@@ -196,29 +354,31 @@ if (Test-PortInUse -Port $WebPort) {
     throw "Cannot start Next.js frontend because port $WebPort is already occupied."
 }
 
-# 4. Verify Python & Node toolchains (preferring npm.cmd to bypass Restricted npm.ps1 policy)
-$PythonCmd = Get-Command python -ErrorAction SilentlyContinue
-if (-not $PythonCmd) { $PythonCmd = Get-Command python3 -ErrorAction SilentlyContinue }
-if (-not $PythonCmd) {
-    throw "Python 3.12+ is required but was not found in PATH."
+# 4. Verify Python >= 3.11 (excluding WindowsApps stub) & Node >= 18.18
+$PythonExe = Find-ValidPythonExe
+if (-not $PythonExe) {
+    throw "Python 3.11+ (excluding WindowsApps stub) is required but was not found."
 }
 
-if (-not $NpmCmd) {
-    throw "Node.js 22+ (npm.cmd) is required but was not found in PATH or $env:LOCALAPPDATA\Programs\nodejs."
+if (-not $NpmCmdPath) {
+    throw "Node.js 18.18+ (npm.cmd) is required but was not found in PATH or standard install locations."
 }
 
 # 5. Prepare Backend virtual environment
 $VenvDir = Join-Path $BackendDir ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
-if (-not (Test-Path $VenvPython)) {
+if (-not (Test-ValidPythonExe -ExePath $VenvPython)) {
     Write-Info "Creating Python virtual environment at backend/.venv..."
-    & $PythonCmd.Source -m venv $VenvDir
+    & $PythonExe -m venv $VenvDir
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
+        throw "Failed to create Python virtual environment at $VenvDir."
+    }
 }
 
 if (-not $SkipInstall) {
     Write-Info "Installing/verifying backend Python dependencies..."
     $ReqRuntimePath = Join-Path $BackendDir "requirements-runtime.txt"
-    $ReqPath = if (Test-Path $ReqRuntimePath) { $ReqRuntimePath } else { Join-Path $BackendDir "requirements.txt" }
+    $ReqPath = if (Test-Path -LiteralPath $ReqRuntimePath -PathType Leaf) { $ReqRuntimePath } else { Join-Path $BackendDir "requirements.txt" }
     & $VenvPython -m pip install --disable-pip-version-check --prefer-binary --quiet -r $ReqPath
     if ($LASTEXITCODE -ne 0) {
         throw "pip install failed for $ReqPath."
@@ -227,11 +387,14 @@ if (-not $SkipInstall) {
 
 # 6. Prepare Frontend Node.js dependencies
 $WebNodeModules = Join-Path $WebDir "node_modules"
-if (-not $SkipInstall -and -not (Test-Path $WebNodeModules)) {
+if (-not $SkipInstall -and -not (Test-Path -LiteralPath $WebNodeModules)) {
     Write-Info "Installing frontend npm dependencies in apps/web..."
-    Push-Location $WebDir
+    Push-Location -LiteralPath $WebDir
     try {
-        & $NpmCmd.Source install
+        & $NpmCmdPath install
+        if ($LASTEXITCODE -ne 0) {
+            throw "npm install failed in apps/web."
+        }
     } finally {
         Pop-Location
     }
@@ -257,13 +420,13 @@ try {
         }
         try {
             $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$BackendPort/health" -TimeoutSec 2 -ErrorAction Stop
-            if ($resp.status -eq "ok") {
+            if ($resp.status -eq "ok" -and $resp.service -eq "colab-agent-ide-backend") {
                 $healthy = $true
                 break
             }
         } catch {
-            Start-Sleep -Milliseconds 500
         }
+        Start-Sleep -Milliseconds 500
     }
 
     if ($healthy) {
@@ -273,7 +436,7 @@ try {
     }
 
     Write-Info "Starting Next.js frontend on http://127.0.0.1:$WebPort ..."
-    $FrontendProc = Start-Process -FilePath $NpmCmd.Source `
+    $FrontendProc = Start-Process -FilePath $NpmCmdPath `
         -ArgumentList @("exec", "--", "next", "dev", "-H", "127.0.0.1", "-p", "$WebPort") `
         -WorkingDirectory $WebDir `
         -NoNewWindow `
@@ -295,13 +458,7 @@ try {
 } finally {
     Write-Info "Stopping Colab Agent IDE services..."
     foreach ($proc in @($FrontendProc, $BackendProc)) {
-        if ($null -ne $proc -and -not $proc.HasExited) {
-            try {
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            } catch {
-                # Process already terminated
-            }
-        }
+        Stop-ProcessTree -ProcessObj $proc
     }
     Write-Info "Shutdown complete."
 }

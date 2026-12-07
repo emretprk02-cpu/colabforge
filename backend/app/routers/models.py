@@ -17,6 +17,8 @@ from app.schemas.models import (
 from app.services.colab_bridge import ColabBridge, ColabBridgeError, get_colab_bridge
 from app.services.drive_service import ensure_valid_access_token
 from app.services.model_catalog import (
+    CUDA_OVERHEAD_GB,
+    calculate_required_vram_gb,
     evaluate_model_entry,
     get_compatible_models,
     get_model_spec,
@@ -48,7 +50,7 @@ def _parse_last_json_object(stdout_text: str) -> dict[str, Any]:
 
 @router.get("/compatible", response_model=CompatibleModelsResponse)
 async def list_compatible_models(
-    vram_gb: Optional[float] = Query(default=None, ge=0.0),
+    vram_gb: Optional[float] = Query(default=None, ge=0.0, le=1024.0),
     session: SessionData = Depends(require_authenticated_session),
 ) -> CompatibleModelsResponse:
     if vram_gb is not None:
@@ -85,18 +87,27 @@ async def deploy_model(
             detail="No active Colab GPU runtime detected. Start a GPU runtime before deploying a model.",
         )
 
+    context_length = payload.context_length or spec.recommended_ctx
+    scaled_kv_gb = round(
+        spec.kv_cache_q8_0_gb * (context_length / max(1, spec.recommended_ctx)),
+        2,
+    )
+    scaled_required_vram = calculate_required_vram_gb(
+        spec.model_weight_gb,
+        scaled_kv_gb,
+        CUDA_OVERHEAD_GB,
+    )
     evaluation = evaluate_model_entry(spec, session.gpu.vram_total_gb)
-    if not evaluation.compatible:
+    if not evaluation.compatible or scaled_required_vram > session.gpu.vram_total_gb:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=evaluation.locked_reason
             or (
-                f"Model '{spec.id}' requires {evaluation.required_vram_gb:.2f} GB VRAM, "
+                f"Model '{spec.id}' at ctx={context_length} requires {scaled_required_vram:.2f} GB VRAM, "
                 f"exceeding available {session.gpu.vram_total_gb:.2f} GB."
             ),
         )
 
-    context_length = payload.context_length or spec.recommended_ctx
     model_path = f"/content/models/{spec.gguf_filename}"
     llama_url = session.llama_server_url or settings.llama_server_base_url
 
@@ -106,12 +117,13 @@ async def deploy_model(
     drive_warning: Optional[str] = None
     drive_token: Optional[str] = None
 
+    colab_token = await ensure_valid_access_token(
+        session=session,
+        settings=settings,
+        store=store,
+    )
     if payload.storage_target == "nvme_and_gdrive":
-        drive_token = await ensure_valid_access_token(
-            session=session,
-            settings=settings,
-            store=store,
-        )
+        drive_token = colab_token
 
     download_cmd = (
         "python3 /content/runtime_scripts/download_model.py "
@@ -125,11 +137,12 @@ async def deploy_model(
         "--host 127.0.0.1 --port 8080 "
         f"--ctx-size {int(context_length)} --json"
     )
+    actual_context_length = context_length
 
     try:
         if payload.storage_target == "nvme_and_gdrive" and drive_token:
             restore_res = await bridge.run_script_with_env(
-                access_token=session.access_token,
+                access_token=colab_token,
                 runtime_session_id=session.runtime_session_id,
                 script_path="/content/runtime_scripts/drive_cache.py",
                 args=[
@@ -159,22 +172,48 @@ async def deploy_model(
                 )
 
         if not loaded_from_drive_cache:
-            dl_res = await bridge.execute_shell(
-                access_token=session.access_token,
-                runtime_session_id=session.runtime_session_id,
-                command=download_cmd,
-                timeout_seconds=300,
-                runtime_endpoint=session.runtime_endpoint,
-            )
+            hf_token = settings.hf_token.strip()
+            if hf_token:
+                dl_res = await bridge.run_script_with_env(
+                    access_token=colab_token,
+                    runtime_session_id=session.runtime_session_id,
+                    script_path="/content/runtime_scripts/download_model.py",
+                    args=[
+                        "--repo-id",
+                        spec.hf_repo_id,
+                        "--filename",
+                        spec.gguf_filename,
+                        "--dest-dir",
+                        "/content/models",
+                        "--json",
+                    ],
+                    env_vars={"HF_TOKEN": hf_token},
+                    timeout_seconds=300,
+                    runtime_endpoint=session.runtime_endpoint,
+                )
+            else:
+                dl_res = await bridge.execute_shell(
+                    access_token=colab_token,
+                    runtime_session_id=session.runtime_session_id,
+                    command=download_cmd,
+                    timeout_seconds=300,
+                    runtime_endpoint=session.runtime_endpoint,
+                )
             if dl_res.exit_code != 0 or dl_res.timed_out:
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=f"Model download failed on Colab NVMe: {dl_res.stderr or dl_res.stdout}",
                 )
 
-            if payload.storage_target == "nvme_and_gdrive" and drive_token:
+            if payload.storage_target == "nvme_and_gdrive":
+                drive_token = await ensure_valid_access_token(
+                    session=session,
+                    settings=settings,
+                    store=store,
+                )
+                colab_token = drive_token
                 store_res = await bridge.run_script_with_env(
-                    access_token=session.access_token,
+                    access_token=colab_token,
                     runtime_session_id=session.runtime_session_id,
                     script_path="/content/runtime_scripts/drive_cache.py",
                     args=[
@@ -208,8 +247,13 @@ async def deploy_model(
                         "ancak Colab NVMe üzerinden başarıyla başlatıldı."
                     )
 
+        colab_token = await ensure_valid_access_token(
+            session=session,
+            settings=settings,
+            store=store,
+        )
         start_res = await bridge.execute_shell(
-            access_token=session.access_token,
+            access_token=colab_token,
             runtime_session_id=session.runtime_session_id,
             command=start_cmd,
             timeout_seconds=180,
@@ -220,6 +264,10 @@ async def deploy_model(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Failed to start isolated llama-server: {start_res.stderr or start_res.stdout}",
             )
+        start_json = _parse_last_json_object(start_res.stdout)
+        raw_ctx = start_json.get("dynamic_ctx")
+        if isinstance(raw_ctx, (int, float)) and raw_ctx > 0:
+            actual_context_length = int(raw_ctx)
     except ColabBridgeError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -227,7 +275,23 @@ async def deploy_model(
         ) from exc
 
     healthy = await bridge.check_llama_server_health(llama_url)
+    if not healthy and session.runtime_session_id:
+        healthy = await bridge.check_remote_llama_health(
+            access_token=colab_token,
+            runtime_session_id=session.runtime_session_id,
+            runtime_endpoint=session.runtime_endpoint,
+        )
     if not healthy:
+        try:
+            await bridge.execute_shell(
+                access_token=colab_token,
+                runtime_session_id=session.runtime_session_id,
+                command="python3 /content/runtime_scripts/start_llama_server.py --stop --json",
+                timeout_seconds=30,
+                runtime_endpoint=session.runtime_endpoint,
+            )
+        except Exception as stop_exc:
+            logger.warning("Failed to stop unhealthy llama-server on Colab: %s", stop_exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"llama-server did not pass health check at {llama_url.rstrip('/')}/health.",
@@ -253,7 +317,7 @@ async def deploy_model(
         model_id=spec.id,
         model_path=model_path,
         llama_server_url=llama_url,
-        context_length=context_length,
+        context_length=actual_context_length,
         healthy=True,
         message=message,
         storage_target=payload.storage_target,

@@ -18,13 +18,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -50,11 +54,15 @@ NVIDIA_SMI_CMD = [
 ]
 
 COMMON_LLAMA_SERVER_PATHS = (
+    "/content/bin/llama-server",
     "/usr/local/bin/llama-server",
     "/content/llama.cpp/build/bin/llama-server",
     "/opt/llama.cpp/bin/llama-server",
     "/usr/bin/llama-server",
 )
+DEFAULT_LLAMA_BIN_DIR = "/content/bin"
+LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+_TRUSTED_RELEASE_HOSTS = ("api.github.com", "github.com", "githubusercontent.com")
 
 
 class InsufficientVRAMError(RuntimeError):
@@ -297,6 +305,134 @@ def find_llama_server_binary(explicit_bin: str | None = None) -> str:
     )
 
 
+def _is_trusted_release_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return any(host == d or host.endswith(f".{d}") for d in _TRUSTED_RELEASE_HOSTS)
+
+
+def provision_llama_server_binary(install_dir: str | Path = DEFAULT_LLAMA_BIN_DIR) -> str:
+    """
+    Download and install prebuilt Linux ``llama-server`` binary into ``/content/bin/llama-server``
+    from official ``ggml-org/llama.cpp`` GitHub releases when missing on a clean Colab VM.
+    """
+    if platform.system() != "Linux":
+        raise FileNotFoundError(
+            "Automatic llama-server binary provisioning is only supported on Linux Colab VMs."
+        )
+
+    bin_dir = Path(install_dir)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    target_bin = bin_dir / "llama-server"
+
+    req = urllib.request.Request(
+        LLAMA_CPP_RELEASES_API,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "colab-agent-ide/2.0",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=30.0) as resp:
+        release = json.loads(resp.read().decode("utf-8"))
+
+    assets = release.get("assets") or []
+    arch = platform.machine().lower()
+    arch_token = "arm64" if "aarch64" in arch or "arm64" in arch else "x64"
+    preferred_url: str | None = None
+    fallback_url: str | None = None
+
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name", "")).lower()
+        dl_url = str(asset.get("browser_download_url", ""))
+        if not dl_url or not _is_trusted_release_url(dl_url):
+            continue
+        if not (name.endswith(".tar.gz") or name.endswith(".tgz")):
+            continue
+        if "ubuntu" in name and arch_token in name:
+            if "cuda" in name or "cu12" in name:
+                preferred_url = dl_url
+                break
+            if fallback_url is None:
+                fallback_url = dl_url
+
+    chosen_url = preferred_url or fallback_url
+    if not chosen_url:
+        raise FileNotFoundError(
+            "No compatible prebuilt Linux llama-server release archive found on GitHub."
+        )
+
+    _log(f"Provisioning llama-server binary from {chosen_url} into {bin_dir}...")
+    with tempfile.TemporaryDirectory(prefix="llama_prov_") as tmpdir:
+        archive_path = Path(tmpdir) / "llama.tar.gz"
+        dl_req = urllib.request.Request(
+            chosen_url,
+            headers={"User-Agent": "colab-agent-ide/2.0"},
+            method="GET",
+        )
+        with urllib.request.urlopen(dl_req, timeout=180.0) as resp, archive_path.open("wb") as out_f:
+            shutil.copyfileobj(resp, out_f)
+
+        with tarfile.open(archive_path, "r:gz") as tar:
+            for member in tar.getmembers():
+                if not member.isfile() or member.issym() or member.islnk():
+                    continue
+                member_name = Path(member.name).name
+                if not member_name or ".." in member.name:
+                    continue
+                if member_name == "llama-server" or member_name.endswith(".so") or ".so." in member_name:
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        continue
+                    dst = bin_dir / member_name
+                    tmp_dst = bin_dir / f".{member_name}.tmp"
+                    with tmp_dst.open("wb") as dst_f:
+                        shutil.copyfileobj(extracted, dst_f)
+                    os.chmod(tmp_dst, 0o755)
+                    os.replace(tmp_dst, dst)
+
+    if not target_bin.is_file() or not os.access(target_bin, os.X_OK):
+        raise FileNotFoundError(
+            f"Provisioned archive did not contain executable '{target_bin}'."
+        )
+    return str(target_bin)
+
+
+def ensure_llama_server_binary(
+    explicit_bin: str | None = None,
+    install_dir: str | Path = DEFAULT_LLAMA_BIN_DIR,
+) -> str:
+    """Find ``llama-server`` or provision it into ``/content/bin/llama-server`` if absent."""
+    try:
+        return find_llama_server_binary(explicit_bin)
+    except FileNotFoundError:
+        if explicit_bin is not None:
+            raise
+        return provision_llama_server_binary(install_dir=install_dir)
+
+
+def detect_flash_attn_args(llama_bin: str) -> list[str]:
+    """Probe ``llama-server --help`` to select ``--flash-attn on`` vs legacy ``--flash-attn``."""
+    try:
+        proc = subprocess.run(
+            [llama_bin, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        help_text = f"{proc.stdout}\n{proc.stderr}"
+        if re.search(r"--flash-attn[^\n]*(?:on\|off|on,\s*off|\[on\|off|auto)", help_text, re.IGNORECASE):
+            return ["--flash-attn", "on"]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ["--flash-attn"]
+
+
 def build_llama_server_command(
     llama_bin: str,
     model_path: str | Path,
@@ -304,9 +440,12 @@ def build_llama_server_command(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     ngl: int = DEFAULT_NGL,
+    flash_attn_args: list[str] | None = None,
+    use_jinja: bool = False,
 ) -> list[str]:
-    """Construct the exact API_REFERENCES.md ``llama-server`` invocation flags."""
-    return [
+    """Construct the ``llama-server`` invocation flags."""
+    fa_args = flash_attn_args if flash_attn_args is not None else ["--flash-attn"]
+    cmd = [
         llama_bin,
         "-m",
         str(model_path),
@@ -320,10 +459,13 @@ def build_llama_server_command(
         "q8_0",
         "-ctv",
         "q8_0",
-        "--flash-attn",
+        *fa_args,
         "-c",
         str(dynamic_ctx),
     ]
+    if use_jinja:
+        cmd.append("--jinja")
+    return cmd
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -369,9 +511,24 @@ def read_pid_file(pid_file: str | Path = DEFAULT_PID_FILE) -> int | None:
         return None
 
 
+def _pid_matches_llama_server(pid: int) -> bool:
+    """Verify `/proc/<pid>/cmdline` belongs to `llama-server` before signaling to avoid PID-reuse kills."""
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if not cmdline_path.exists():
+        return True
+    try:
+        raw = cmdline_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return "llama-server" in raw
+
+
 def _terminate_pid_group(pid: int, force: bool = False) -> None:
     """Send SIGTERM/SIGKILL to a detached process group (POSIX) or PID (Windows)."""
     if os.name == "posix":
+        if not _pid_matches_llama_server(pid):
+            _log(f"Refusing to kill PID {pid}: /proc/{pid}/cmdline does not match llama-server.")
+            return
         sig = signal.SIGKILL if force else signal.SIGTERM
         try:
             os.killpg(os.getpgid(pid), sig)
@@ -550,7 +707,7 @@ def start_llama_server(
         requested_ctx=requested_ctx,
     )
 
-    resolved_bin = find_llama_server_binary(llama_bin)
+    resolved_bin = ensure_llama_server_binary(llama_bin)
     cmd = build_llama_server_command(
         llama_bin=resolved_bin,
         model_path=resolved_model,
@@ -558,6 +715,8 @@ def start_llama_server(
         host=host,
         port=port,
         ngl=ngl,
+        flash_attn_args=detect_flash_attn_args(resolved_bin),
+        use_jinja=True,
     )
 
     log_path.parent.mkdir(parents=True, exist_ok=True)

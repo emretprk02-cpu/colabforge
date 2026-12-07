@@ -433,3 +433,202 @@ def test_zero_client_secret_in_backend_app_code() -> None:
         content = py_file.read_text(encoding="utf-8")
         assert "GOOGLE_CLIENT_SECRET" not in content, f"Forbidden secret ref in {py_file}"
         assert "google_client_secret" not in content, f"Forbidden secret attr in {py_file}"
+
+
+def test_sec009_layer1_ast_and_layer2_kernel_singleton_isolation() -> None:
+    # Layer-1 AST catches importlib, os.open, os.truncate, os.mkdir, os.posix_spawn,
+    # getattr/setattr/vars/globals, "".join(...), and f-string FormattedValue
+    for obfuscated in (
+        "import importlib\nimportlib.import_module('subprocess')",
+        "import os\nos.open('/etc/passwd', os.O_WRONLY)",
+        "import os\nos.truncate('/tmp/x', 0)",
+        "import os\nos.mkdir('/tmp/evil')",
+        "import os\nos.posix_spawn('/bin/sh', ['sh'], {})",
+        "import os\ngetattr(os, 'sys' + 'tem')('id')",
+        "import os\nvars(os)['system']('id')",
+        "globals()['__builtins__']",
+    ):
+        assessment = assess_cell_code_risk(obfuscated, "autonomous")
+        assert assessment.requires_approval is True, f"Expected approval for: {obfuscated}"
+
+    join_drive = "p = ''.join(['/content/', 'drive/', 'MyDrive/secret.csv'])\nopen(p, 'w').write('x')"
+    assert code_mutates_drive(join_drive) is True
+    assert assess_cell_code_risk(join_drive, "autonomous").requires_drive_protection is True
+
+    fstr_drive = "a = '/content'\nb = 'drive'\np = f'{a}/{b}/MyDrive/x.csv'\nopen(p, 'w').write('y')"
+    assert code_mutates_drive(fstr_drive) is True
+    assert assess_cell_code_risk(fstr_drive, "autonomous").requires_drive_protection is True
+
+    # Layer-2: NO _SB_ACTIVE kill-switch, fresh namespace, single kernel-lifetime hook,
+    # immutable sentinel, nested call blocked, ctypes blocked, allow_drive_writes != allow_process_exec
+    cell1 = build_runtime_audit_wrapped_code(
+        "assert '_SB_ACTIVE' not in globals()\n"
+        "import sys\n"
+        "try:\n"
+        "    sys._colab_agent_sandbox_runner.tamper = 1\n"
+        "    raise AssertionError('Sentinel mutation should fail')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "try:\n"
+        "    sys._colab_agent_sandbox_runner('x = 1', ['/'], True)\n"
+        "    raise AssertionError('Nested escalation should fail')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "print('CELL1_OK')\n",
+        allow_drive_writes=True,
+        allow_process_exec=False,
+    )
+    cell2 = build_runtime_audit_wrapped_code(
+        "import ctypes\n"
+        "ctypes.c_int(1)\n"
+        "ctypes.addressof(ctypes.c_int(1))\n",
+        allow_drive_writes=True,
+        allow_process_exec=False,
+    )
+    # Count addaudithook calls across two wrapped cells in the same Python kernel
+    harness = (
+        "import sys\n"
+        "_orig_add = sys.addaudithook\n"
+        "_hook_count = [0]\n"
+        "def _counting_add(h):\n"
+        "    _hook_count[0] += 1\n"
+        "    return _orig_add(h)\n"
+        "sys.addaudithook = _counting_add\n"
+        + cell1
+        + "\n"
+        + build_runtime_audit_wrapped_code("print('CELL1B_OK')", allow_drive_writes=False, allow_process_exec=False)
+        + "\nprint(f'HOOKS={_hook_count[0]}')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", harness], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "CELL1_OK" in proc.stdout
+    assert "CELL1B_OK" in proc.stdout
+    assert "HOOKS=1" in proc.stdout
+
+    # ctypes.* blocked when allow_process_exec=False even if allow_drive_writes=True
+    proc_ctypes = subprocess.run([sys.executable, "-c", cell2], capture_output=True, text=True, check=False)
+    assert proc_ctypes.returncode != 0
+    assert "PermissionError" in proc_ctypes.stderr
+
+
+def test_sec010_host_csrf_and_security_headers_middleware() -> None:
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        watchdog_shared_secret="wd-secret-123",
+    )
+    store = SessionStore()
+    session = store.create_session(
+        user=UserProfile(id="h-1", email="h1@example.com", name="Host User"),
+        access_token="tok",
+    )
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_session_store] = lambda: store
+
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    # Security headers present on normal GET
+    ok_resp = client.get("/health", headers={"Host": "localhost:8000"})
+    assert ok_resp.status_code == 200
+    assert ok_resp.headers["cache-control"] == "no-store"
+    assert ok_resp.headers["pragma"] == "no-cache"
+    assert ok_resp.headers["referrer-policy"] == "no-referrer"
+    assert ok_resp.headers["x-content-type-options"] == "nosniff"
+    assert ok_resp.headers["x-frame-options"] == "DENY"
+
+    # IPv6 loopback host accepted
+    ipv6_resp = client.get("/health", headers={"Host": "[::1]:8000"})
+    assert ipv6_resp.status_code == 200
+
+    # DNS rebinding Host rejected
+    bad_host = client.get("/health", headers={"Host": "evil.attacker.com:8000"})
+    assert bad_host.status_code == 400
+
+    # CSRF Origin check rejects disallowed Origin on state-changing POST
+    bad_origin = client.post("/runtime/stop", headers={"Origin": "https://evil.attacker.com"})
+    assert bad_origin.status_code == 403
+
+    # Sec-Fetch-Site: cross-site rejected unless Origin is explicitly allowlisted
+    cross_site = client.post("/runtime/stop", headers={"Sec-Fetch-Site": "cross-site"})
+    assert cross_site.status_code == 403
+
+    # Allowed Origin succeeds
+    good_origin = client.post("/runtime/stop", headers={"Origin": "http://localhost:3000"})
+    assert good_origin.status_code == 200
+
+    # /runtime/idle-signal is exempted from Origin/Sec-Fetch-Site check (uses X-Watchdog-Secret)
+    idle_sig = client.post(
+        "/runtime/idle-signal",
+        json={"event": "idle_warning_25m", "idle_seconds": 1500, "remaining_seconds": 300},
+        headers={"X-Watchdog-Secret": "wd-secret-123", "Origin": "https://colab.research.google.com"},
+    )
+    assert idle_sig.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_sec011_mcp_path_restriction_and_no_cli_fallback_on_401_or_secrets(monkeypatch) -> None:
+    import app.services.colab_bridge as cb_mod
+
+    cli_called = {"count": 0}
+
+    async def fake_cli(*args, **kwargs):  # type: ignore[no-untyped-def]
+        cli_called["count"] += 1
+        raise AssertionError("CLI fallback must not be called on SSRF/401/secret payloads")
+
+    with pytest.raises(ValueError):
+        validate_mcp_endpoint(
+            "https://colaboratory.googleapis.com/v1/admin",
+            "https://colaboratory.googleapis.com/mcp",
+        )
+
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+    )
+
+    def handler_401(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="Unauthorized")
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_401)),
+    )
+    monkeypatch.setattr(bridge, "_run_colab_cli", fake_cli)
+    monkeypatch.setattr(cb_mod.shutil, "which", lambda _bin: "/usr/bin/colab")
+
+    # 1) SSRF ValueError must not fall back to CLI
+    with pytest.raises(ValueError):
+        await bridge.execute_code(
+            access_token="tok",
+            runtime_session_id="rt-1",
+            code="print(1)",
+            runtime_endpoint="https://evil.example.com/mcp",
+        )
+
+    # 2) HTTP 401 must not fall back to CLI
+    with pytest.raises(cb_mod.ColabBridgeError, match="401"):
+        await bridge.execute_code(
+            access_token="tok",
+            runtime_session_id="rt-1",
+            code="print(1)",
+        )
+
+    # 3) Secret-bearing run_script_with_env must not fall back to CLI even on 500
+    def handler_500(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="Internal error")
+
+    bridge_500 = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler_500)),
+    )
+    monkeypatch.setattr(bridge_500, "_run_colab_cli", fake_cli)
+    with pytest.raises(cb_mod.ColabBridgeError, match="CLI fallback disabled"):
+        await bridge_500.run_script_with_env(
+            access_token="tok",
+            runtime_session_id="rt-1",
+            script_path="/content/runtime_scripts/drive_cache.py",
+            args=["--mode", "restore"],
+            env_vars={"GOOGLE_DRIVE_ACCESS_TOKEN": "ya29.secret"},
+        )
+    assert cli_called["count"] == 0

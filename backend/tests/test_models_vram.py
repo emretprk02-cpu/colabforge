@@ -270,8 +270,10 @@ def test_deploy_storage_target_nvme_and_gdrive_cache_flows() -> None:
     assert "drive_cache.py" in executed_codes[0]
     assert "download_model.py" not in executed_codes[0] and "download_model.py" not in executed_codes[1]
     assert "start_llama_server.py" in executed_codes[1]
-    # Verify token passed via env dict, NEVER inside subprocess _cmd argv list
-    assert "_env.update({'GOOGLE_DRIVE_ACCESS_TOKEN': 'ya29.drive-secret-token'})" in executed_codes[0]
+    # Verify token is never passed in plaintext or inside subprocess _cmd argv list
+    assert "ya29.drive-secret-token" not in executed_codes[0]
+    assert "0o600" in executed_codes[0]
+    assert "os.unlink" in executed_codes[0]
     assert "_cmd = [sys.executable, '/content/runtime_scripts/drive_cache.py'" in executed_codes[0]
 
     # 2) Cache MISS -> downloads from HF then stores to Drive
@@ -317,3 +319,101 @@ def test_deploy_storage_target_nvme_and_gdrive_cache_flows() -> None:
     assert nvme_resp.json()["storage_target"] == "nvme"
     assert nvme_resp.json()["drive_cached"] is False
     assert all("drive_cache.py" not in c for c in executed_codes)
+
+
+def test_models_vram_bounds_ctx_scaling_hf_token_dynamic_ctx_and_health_cleanup() -> None:
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        llama_server_base_url="http://127.0.0.1:19998",
+        hf_token="hf_secret_token_test",
+    )
+    store = SessionStore()
+    session = store.create_session(
+        user=UserProfile(id="u-m2", email="m2@example.com", name="M2"),
+        access_token="ya29.m2",
+    )
+    session.runtime_session_id = "colab-rt-t4-2"
+    session.runtime_state = "running"
+    session.gpu = parse_nvidia_smi_output("Tesla T4, 15360, 14900")
+
+    state: dict[str, object] = {"health_ok": True, "executed": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://colaboratory.googleapis.com/mcp":
+            body = json.loads(request.content.decode("utf-8"))
+            code = body["params"]["arguments"].get("code", "")
+            executed = state["executed"]
+            assert isinstance(executed, list)
+            executed.append(code)
+            if "start_llama_server.py" in code and "--stop" not in code:
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {"stdout": json.dumps({"ok": True, "dynamic_ctx": 6144}), "stderr": ""},
+                    },
+                )
+            if "/health" in code:
+                status_code = 200 if state["health_ok"] else 503
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {"stdout": json.dumps({"status": status_code}), "stderr": ""},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": '{"ok": true}', "stderr": ""}},
+            )
+        if str(request.url) == "http://127.0.0.1:19998/health":
+            raise httpx.ConnectError("No local tunnel")
+        return httpx.Response(404)
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    # 1) Huge vram_gb query rejected (le=1024.0)
+    assert client.get("/models/compatible?vram_gb=99999").status_code == 422
+
+    # 2) Excessively large context_length exceeding VRAM rejected with 422
+    too_big_ctx = client.post(
+        "/models/deploy",
+        json={"model_id": "qwen2.5-coder-7b-q4_k_m", "context_length": 262144},
+    )
+    assert too_big_ctx.status_code == 422
+
+    # 3) HF_TOKEN forwarded via run_script_with_env (no plaintext secret), dynamic_ctx=6144 parsed,
+    #    and remote Colab health fallback succeeds when local tunnel gives ConnectError
+    ok_resp = client.post(
+        "/models/deploy",
+        json={"model_id": "qwen2.5-coder-7b-q4_k_m", "context_length": 8192},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["context_length"] == 6144
+    executed_list = state["executed"]
+    assert isinstance(executed_list, list)
+    assert "download_model.py" in executed_list[0]
+    assert "hf_secret_token_test" not in executed_list[0]
+    assert "0o600" in executed_list[0]
+
+    # 4) Failed post-start health check stops llama-server and returns 503
+    state["health_ok"] = False
+    executed_list.clear()
+    fail_resp = client.post(
+        "/models/deploy",
+        json={"model_id": "qwen2.5-coder-7b-q4_k_m", "context_length": 8192},
+    )
+    assert fail_resp.status_code == 503
+    assert any("--stop" in cmd for cmd in executed_list)

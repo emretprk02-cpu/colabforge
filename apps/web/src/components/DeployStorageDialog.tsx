@@ -38,9 +38,18 @@ export function DeployStorageDialog({
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const firstOptionRef = useRef<HTMLButtonElement>(null);
+  const secondOptionRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
 
   useEffect(() => {
-    if (!model) return;
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  const modelId = model?.id ?? null;
+  const isOpen = modelId !== null;
+
+  useEffect(() => {
+    if (!modelId) return;
     setSelectedTarget("nvme_and_gdrive");
     setRememberForSession(false);
 
@@ -48,10 +57,18 @@ export function DeployStorageDialog({
       firstOptionRef.current?.focus();
     }, 0);
 
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [modelId]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
 
@@ -74,10 +91,30 @@ export function DeployStorageDialog({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => {
-      window.clearTimeout(timer);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [model, onClose]);
+  }, [isOpen]);
+
+  const handleRadioGroupKeyDown = (
+    event: React.KeyboardEvent<HTMLDivElement>
+  ) => {
+    if (
+      event.key === "ArrowDown" ||
+      event.key === "ArrowRight" ||
+      event.key === "ArrowUp" ||
+      event.key === "ArrowLeft"
+    ) {
+      event.preventDefault();
+      const nextTarget: StorageTarget =
+        selectedTarget === "nvme_and_gdrive" ? "nvme" : "nvme_and_gdrive";
+      setSelectedTarget(nextTarget);
+      if (nextTarget === "nvme_and_gdrive") {
+        firstOptionRef.current?.focus();
+      } else {
+        secondOptionRef.current?.focus();
+      }
+    }
+  };
 
   if (!model) return null;
 
@@ -128,6 +165,7 @@ export function DeployStorageDialog({
         <div
           role="radiogroup"
           aria-label="Model depolama seçimi"
+          onKeyDown={handleRadioGroupKeyDown}
           className="space-y-3 p-5"
         >
           {/* Option 1: NVMe + Google Drive Cache */}
@@ -136,6 +174,7 @@ export function DeployStorageDialog({
             type="button"
             role="radio"
             aria-checked={selectedTarget === "nvme_and_gdrive"}
+            tabIndex={selectedTarget === "nvme_and_gdrive" ? 0 : -1}
             onClick={() => setSelectedTarget("nvme_and_gdrive")}
             className={cn(
               "w-full rounded-lg border p-3.5 text-left transition focus:outline-none focus:ring-2 focus:ring-sky-500/60",
@@ -210,9 +249,11 @@ export function DeployStorageDialog({
 
           {/* Option 2: Colab NVMe Only */}
           <button
+            ref={secondOptionRef}
             type="button"
             role="radio"
             aria-checked={selectedTarget === "nvme"}
+            tabIndex={selectedTarget === "nvme" ? 0 : -1}
             onClick={() => setSelectedTarget("nvme")}
             className={cn(
               "w-full rounded-lg border p-3.5 text-left transition focus:outline-none focus:ring-2 focus:ring-sky-500/60",

@@ -22,9 +22,20 @@ interface DiffLine {
 const MONACO_LOAD_TIMEOUT_MS = 6000;
 const MAX_LCS_CELLS = 400_000;
 
+function splitLines(text: string): string[] {
+  return text.length === 0 ? [] : text.split(/\r?\n/);
+}
+
+function hasWindowMonaco(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean((window as Window & { monaco?: unknown }).monaco)
+  );
+}
+
 function computeLineDiff(original: string, modified: string): DiffLine[] {
-  const oldLines = original.split(/\r?\n/);
-  const newLines = modified.split(/\r?\n/);
+  const oldLines = splitLines(original);
+  const newLines = splitLines(modified);
 
   let prefix = 0;
   while (
@@ -60,7 +71,7 @@ function computeLineDiff(original: string, modified: string): DiffLine[] {
   const m = midOld.length;
   const n = midNew.length;
 
-  if (m * n > MAX_LCS_CELLS) {
+  if (m === 0 || n === 0 || m * n > MAX_LCS_CELLS) {
     for (let i = 0; i < m; i++) {
       result.push({
         kind: "removed",
@@ -77,7 +88,7 @@ function computeLineDiff(original: string, modified: string): DiffLine[] {
         text: midNew[j],
       });
     }
-  } else if (m > 0 || n > 0) {
+  } else {
     const cols = n + 1;
     const dp = new Int32Array((m + 1) * cols);
     for (let i = m - 1; i >= 0; i--) {
@@ -194,9 +205,29 @@ export function MonacoDiffPane({
   const [monacoLoaded, setMonacoLoaded] = useState(false);
   const [useFallback, setUseFallback] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
+  const [retryHint, setRetryHint] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const editorOptions = useMemo(
+    () => ({
+      readOnly: true,
+      renderSideBySide: true,
+      minimap: { enabled: false },
+      scrollBeyondLastLine: false,
+      fontSize: 12,
+      lineHeight: 19,
+      fontFamily:
+        "JetBrains Mono, Cascadia Code, Fira Code, Consolas, monospace",
+      automaticLayout: true,
+      renderOverviewRuler: true,
+      diffWordWrap: "on" as const,
+      originalEditable: false,
+    }),
+    []
+  );
 
   useEffect(() => {
-    if (monacoLoaded) {
+    if (monacoLoaded || useFallback) {
       return;
     }
     const timer = window.setTimeout(() => {
@@ -206,7 +237,7 @@ export function MonacoDiffPane({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [retryKey, monacoLoaded]);
+  }, [retryKey, monacoLoaded, useFallback]);
 
   const diffLines = useMemo(
     () => (useFallback ? computeLineDiff(original, modified) : []),
@@ -214,69 +245,117 @@ export function MonacoDiffPane({
   );
 
   const handleRetryMonaco = () => {
-    setMonacoLoaded(false);
-    setUseFallback(false);
-    setRetryKey((prev) => prev + 1);
+    if (hasWindowMonaco()) {
+      setMonacoLoaded(false);
+      setUseFallback(false);
+      setRetryHint(null);
+      setRetryKey((prev) => prev + 1);
+      return;
+    }
+    setRetryHint(
+      "Monaco CDN erişilemediğinden çevrimdışı fark görünümü aktif; bağlantı geri geldiğinde sayfayı yenileyebilirsiniz."
+    );
+  };
+
+  const handleCopyDiff = async () => {
+    const formatted = diffLines
+      .map((line) => {
+        const prefix =
+          line.kind === "removed" ? "-" : line.kind === "added" ? "+" : " ";
+        return `${prefix}${line.text}`;
+      })
+      .join("\n");
+    try {
+      await navigator.clipboard.writeText(formatted);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setRetryHint("Panoya kopyalama tarayıcı izni nedeniyle başarısız oldu.");
+    }
   };
 
   if (useFallback) {
+    const canRemountMonaco = hasWindowMonaco();
     return (
       <div className="flex h-full flex-col bg-[#0b0d10] text-zinc-100">
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[#27272a] bg-[#11151c] px-3 py-2 text-xs">
-          <span className="text-zinc-300">
-            Çevrimdışı fark görünümü (Monaco CDN erişilemedi)
-          </span>
-          <button
-            type="button"
-            onClick={handleRetryMonaco}
-            className="shrink-0 rounded border border-[#27272a] bg-[#0b0d10] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-[#161b24]"
-          >
-            Monaco&apos;yu tekrar dene
-          </button>
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#27272a] bg-[#11151c] px-3 py-2 text-xs">
+          <div className="flex flex-col gap-0.5">
+            <span className="font-medium text-zinc-200">
+              Çevrimdışı fark görünümü aktif (Monaco CDN yüklenemedi)
+            </span>
+            <span className="text-[11px] text-zinc-400">
+              {retryHint ??
+                "Yerel satır bazlı diff gösteriliyor; tüm değişiklikler eksiksiz incelenebilir."}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleCopyDiff()}
+              className="shrink-0 rounded border border-[#27272a] bg-[#0b0d10] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-[#161b24]"
+            >
+              {copied ? "Kopyalandı" : "Farkı Kopyala"}
+            </button>
+            {canRemountMonaco && (
+              <button
+                type="button"
+                onClick={handleRetryMonaco}
+                className="shrink-0 rounded border border-[#27272a] bg-[#0b0d10] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-[#161b24]"
+              >
+                Monaco&apos;yu tekrar dene
+              </button>
+            )}
+          </div>
         </div>
         <div className="flex-1 overflow-auto font-mono text-[12px] leading-[19px]">
-          {diffLines.map((line, index) => {
-            const rowClass =
-              line.kind === "removed"
-                ? "bg-rose-500/10 text-rose-200"
-                : line.kind === "added"
-                  ? "bg-emerald-500/10 text-emerald-200"
-                  : "text-zinc-300";
-            const sigil =
-              line.kind === "removed"
-                ? "-"
-                : line.kind === "added"
-                  ? "+"
-                  : " ";
-            const sigilClass =
-              line.kind === "removed"
-                ? "text-rose-400"
-                : line.kind === "added"
-                  ? "text-emerald-400"
-                  : "text-zinc-600";
+          {diffLines.length === 0 ? (
+            <div className="flex h-full items-center justify-center text-xs text-zinc-500">
+              Görüntülenecek satır farkı yok.
+            </div>
+          ) : (
+            diffLines.map((line, index) => {
+              const rowClass =
+                line.kind === "removed"
+                  ? "bg-rose-500/10 text-rose-200"
+                  : line.kind === "added"
+                    ? "bg-emerald-500/10 text-emerald-200"
+                    : "text-zinc-300";
+              const sigil =
+                line.kind === "removed"
+                  ? "-"
+                  : line.kind === "added"
+                    ? "+"
+                    : " ";
+              const sigilClass =
+                line.kind === "removed"
+                  ? "text-rose-400"
+                  : line.kind === "added"
+                    ? "text-emerald-400"
+                    : "text-zinc-600";
 
-            return (
-              <div
-                key={`${index}-${line.kind}`}
-                className={`flex items-start ${rowClass}`}
-              >
-                <span className="w-11 shrink-0 select-none border-r border-[#27272a]/70 px-2 text-right text-zinc-500">
-                  {line.oldLine ?? ""}
-                </span>
-                <span className="w-11 shrink-0 select-none border-r border-[#27272a]/70 px-2 text-right text-zinc-500">
-                  {line.newLine ?? ""}
-                </span>
-                <span
-                  className={`w-6 shrink-0 select-none text-center ${sigilClass}`}
+              return (
+                <div
+                  key={`${index}-${line.kind}`}
+                  className={`flex items-start ${rowClass}`}
                 >
-                  {sigil}
-                </span>
-                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words pr-3">
-                  {line.text.length > 0 ? line.text : " "}
-                </span>
-              </div>
-            );
-          })}
+                  <span className="w-11 shrink-0 select-none border-r border-[#27272a]/70 px-2 text-right text-zinc-500">
+                    {line.oldLine ?? ""}
+                  </span>
+                  <span className="w-11 shrink-0 select-none border-r border-[#27272a]/70 px-2 text-right text-zinc-500">
+                    {line.newLine ?? ""}
+                  </span>
+                  <span
+                    className={`w-6 shrink-0 select-none text-center ${sigilClass}`}
+                  >
+                    {sigil}
+                  </span>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap break-words pr-3">
+                    {line.text.length > 0 ? line.text : " "}
+                  </span>
+                </div>
+              );
+            })
+          )}
         </div>
       </div>
     );
@@ -290,25 +369,15 @@ export function MonacoDiffPane({
       original={original}
       modified={modified}
       theme="colab-agent-dark"
+      keepCurrentOriginalModel
+      keepCurrentModifiedModel
       beforeMount={defineHighContrastTheme}
       onMount={() => {
         setMonacoLoaded(true);
         setUseFallback(false);
+        setRetryHint(null);
       }}
-      options={{
-        readOnly: true,
-        renderSideBySide: true,
-        minimap: { enabled: false },
-        scrollBeyondLastLine: false,
-        fontSize: 12,
-        lineHeight: 19,
-        fontFamily:
-          "JetBrains Mono, Cascadia Code, Fira Code, Consolas, monospace",
-        automaticLayout: true,
-        renderOverviewRuler: true,
-        diffWordWrap: "on",
-        originalEditable: false,
-      }}
+      options={editorOptions}
       loading={
         <div className="flex h-full items-center justify-center bg-[#0b0d10] text-xs text-zinc-400">
           Monaco Diff Editor yükleniyor...

@@ -25,6 +25,7 @@ from app.schemas.ws import (
     WsErrorEvent,
 )
 from app.services.colab_bridge import ColabBridge, ColabExecutionResult
+from app.services.drive_service import ensure_valid_access_token
 from app.services.http_client import managed_http_client
 from app.services.sandbox import (
     DRIVE_ROOT,
@@ -35,7 +36,7 @@ from app.services.sandbox import (
     build_safe_remote_file_code,
     evaluate_path_access,
 )
-from app.services.session_store import SessionData
+from app.services.session_store import SessionData, SessionStore, get_session_store
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ class ThinkingStreamParser:
         if not reasoning_delta:
             return []
         events: list[ParsedStreamToken] = []
-        if not self._reasoning_field_active:
+        if not self._reasoning_field_active and not self._in_thinking:
             self._reasoning_field_active = True
             self._thinking_started_perf = time.perf_counter()
             events.append(ParsedStreamToken(kind="thinking_start", timestamp=time.time()))
@@ -265,10 +266,23 @@ class AgentEngine:
         settings: Optional[Settings] = None,
         colab_bridge: Optional[ColabBridge] = None,
         http_client: Optional[httpx.AsyncClient] = None,
+        store: Optional[SessionStore] = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._colab_bridge = colab_bridge or ColabBridge(settings=self._settings)
         self._http_client = http_client
+        self._store = store
+
+    async def _get_valid_access_token(self, session: SessionData) -> str:
+        if session.token_expires_at is None or not session.get_refresh_token():
+            return session.get_access_token()
+        effective_store = self._store or get_session_store()
+        return await ensure_valid_access_token(
+            session=session,
+            settings=self._settings,
+            store=effective_store,
+            http_client=self._http_client,
+        )
 
     async def run_prompt(
         self,
@@ -289,84 +303,151 @@ class AgentEngine:
 
         last_full_text = ""
         last_turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+        current_turn = 1
+        last_remote_touch = time.time()
 
-        for turn_count in range(1, max_turns + 1):
-            turn_id = f"turn-{uuid.uuid4().hex[:12]}"
-            last_turn_id = turn_id
-            session.last_activity_ts = time.time()
+        try:
+            for turn_count in range(1, max_turns + 1):
+                current_turn = turn_count
+                turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+                last_turn_id = turn_id
+                now = time.time()
+                session.last_activity_ts = now
 
-            try:
-                stream_result = await self._stream_llama_turn(
-                    llama_server_url=session.llama_server_url or self._settings.llama_server_base_url,
-                    model_id=prompt_event.model_id,
-                    messages=messages,
-                    turn_id=turn_id,
-                    turn_count=turn_count,
-                    max_turns=max_turns,
-                    thinking_mode=prompt_event.thinking_mode,
-                    emit=emit,
-                )
-            except Exception as exc:
-                logger.exception("llama-server streaming error on turn %s", turn_count)
-                await emit(
-                    WsErrorEvent(
-                        code="llama_server_error",
-                        message=f"Failed to stream from llama-server: {exc}",
-                        recoverable=True,
-                    )
-                )
-                return
+                if session.runtime_session_id and (now - last_remote_touch) >= 60.0:
+                    try:
+                        token = await self._get_valid_access_token(session)
+                        await self._colab_bridge.touch_activity_file(
+                            access_token=token,
+                            runtime_session_id=session.runtime_session_id,
+                            timestamp=now,
+                            runtime_endpoint=session.runtime_endpoint,
+                        )
+                        last_remote_touch = now
+                    except Exception as touch_exc:
+                        logger.debug("Non-fatal activity touch error during run_prompt: %s", touch_exc)
 
-            last_full_text = stream_result.full_text
-
-            if not stream_result.tool_calls:
-                await emit(
-                    AssistantMessageEvent(
+                try:
+                    stream_result = await self._stream_llama_turn(
+                        session=session,
+                        llama_server_url=session.llama_server_url or self._settings.llama_server_base_url,
+                        model_id=prompt_event.model_id,
+                        messages=messages,
                         turn_id=turn_id,
-                        delta="",
-                        done=True,
-                        full_text=stream_result.full_text,
                         turn_count=turn_count,
                         max_turns=max_turns,
+                        thinking_mode=prompt_event.thinking_mode,
+                        emit=emit,
                     )
-                )
-                return
+                except Exception as exc:
+                    logger.exception("llama-server streaming error on turn %s", turn_count)
+                    await emit(
+                        WsErrorEvent(
+                            code="llama_server_error",
+                            message=f"Failed to stream from llama-server: {exc}",
+                            recoverable=True,
+                        )
+                    )
+                    await emit(
+                        AssistantMessageEvent(
+                            turn_id=last_turn_id,
+                            delta="",
+                            done=True,
+                            full_text=last_full_text,
+                            turn_count=current_turn,
+                            max_turns=max_turns,
+                        )
+                    )
+                    return
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": stream_result.full_text or None,
-                    "tool_calls": stream_result.tool_calls,
-                }
-            )
+                last_full_text = stream_result.full_text
 
-            for tc in stream_result.tool_calls:
-                tool_result_str = await self._execute_tool_call(
-                    session=session,
-                    prompt_event=prompt_event,
-                    turn_id=turn_id,
-                    tool_call=tc,
-                    timeout_seconds=timeout_seconds,
-                    emit=emit,
-                    request_approval=request_approval,
-                )
+                if not stream_result.tool_calls:
+                    await emit(
+                        AssistantMessageEvent(
+                            turn_id=turn_id,
+                            delta="",
+                            done=True,
+                            full_text=stream_result.full_text,
+                            turn_count=turn_count,
+                            max_turns=max_turns,
+                        )
+                    )
+                    return
+
                 messages.append(
                     {
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "name": tc["function"]["name"],
-                        "content": tool_result_str,
+                        "role": "assistant",
+                        "content": stream_result.full_text or None,
+                        "tool_calls": stream_result.tool_calls,
                     }
                 )
 
-            if turn_count == max_turns:
+                for tc in stream_result.tool_calls:
+                    tool_result_str = await self._execute_tool_call(
+                        session=session,
+                        prompt_event=prompt_event,
+                        turn_id=turn_id,
+                        tool_call=tc,
+                        timeout_seconds=timeout_seconds,
+                        emit=emit,
+                        request_approval=request_approval,
+                    )
+                    now_after_tool = time.time()
+                    session.last_activity_ts = now_after_tool
+                    if session.runtime_session_id and (now_after_tool - last_remote_touch) >= 60.0:
+                        try:
+                            token = await self._get_valid_access_token(session)
+                            await self._colab_bridge.touch_activity_file(
+                                access_token=token,
+                                runtime_session_id=session.runtime_session_id,
+                                timestamp=now_after_tool,
+                                runtime_endpoint=session.runtime_endpoint,
+                            )
+                            last_remote_touch = now_after_tool
+                        except Exception as touch_exc:
+                            logger.debug("Non-fatal activity touch error after tool call: %s", touch_exc)
+
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "name": tc["function"]["name"],
+                            "content": tool_result_str,
+                        }
+                    )
+
+                if turn_count == max_turns:
+                    await emit(
+                        WsErrorEvent(
+                            code="max_turns_reached",
+                            message=(
+                                f"Autonomous agent stopped after reaching the safety limit "
+                                f"of {max_turns} turns."
+                            ),
+                            recoverable=True,
+                        )
+                    )
+                    await emit(
+                        AssistantMessageEvent(
+                            turn_id=last_turn_id,
+                            delta="",
+                            done=True,
+                            full_text=last_full_text,
+                            turn_count=max_turns,
+                            max_turns=max_turns,
+                        )
+                    )
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Unexpected error during agent run_prompt")
+            try:
                 await emit(
                     WsErrorEvent(
-                        code="max_turns_reached",
-                        message=(
-                            f"Autonomous agent stopped after reaching the safety limit "
-                            f"of {max_turns} turns."
-                        ),
+                        code="agent_internal_error",
+                        message=f"Agent execution failed unexpectedly: {exc}",
                         recoverable=True,
                     )
                 )
@@ -376,11 +457,12 @@ class AgentEngine:
                         delta="",
                         done=True,
                         full_text=last_full_text,
-                        turn_count=max_turns,
+                        turn_count=current_turn,
                         max_turns=max_turns,
                     )
                 )
-                return
+            except Exception:
+                logger.debug("Failed to emit final error event on disconnected socket.")
 
     def _build_system_prompt(self, prompt_event: UserPromptEvent) -> str:
         thinking_directive = (
@@ -399,6 +481,7 @@ class AgentEngine:
     async def _stream_llama_turn(
         self,
         *,
+        session: SessionData,
         llama_server_url: str,
         model_id: str,
         messages: list[dict[str, Any]],
@@ -421,88 +504,153 @@ class AgentEngine:
         assistant_chunks: list[str] = []
         tool_call_accumulators: dict[int, dict[str, Any]] = {}
 
-        async with managed_http_client(
-            self._http_client,
-            timeout=float(self._settings.llama_server_timeout_seconds),
-        ) as client:
-            async with client.stream(
-                "POST",
-                url,
-                json=payload,
-                headers={"Accept": "text/event-stream"},
-            ) as response:
-                if response.status_code >= 400:
-                    body = await response.aread()
-                    raise RuntimeError(
-                        f"llama-server returned HTTP {response.status_code}: "
-                        f"{body.decode('utf-8', errors='replace')[:300]}"
-                    )
+        def _accumulate_tool_calls(raw_tool_calls: Any) -> None:
+            if not isinstance(raw_tool_calls, list):
+                return
+            for tc_delta in raw_tool_calls:
+                if not isinstance(tc_delta, dict):
+                    continue
+                raw_idx = tc_delta.get("index")
+                idx = int(raw_idx) if isinstance(raw_idx, int) else 0
+                acc = tool_call_accumulators.setdefault(
+                    idx,
+                    {
+                        "id": tc_delta.get("id") or f"call_{uuid.uuid4().hex[:10]}",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if tc_delta.get("id"):
+                    acc["id"] = tc_delta["id"]
+                fn = tc_delta.get("function") or {}
+                if isinstance(fn, dict):
+                    fn_name = fn.get("name")
+                    if isinstance(fn_name, str) and fn_name:
+                        if not acc["function"]["name"]:
+                            acc["function"]["name"] = fn_name
+                        elif fn_name != acc["function"]["name"] and not acc["function"]["name"].endswith(fn_name):
+                            acc["function"]["name"] += fn_name
+                    fn_args = fn.get("arguments")
+                    if isinstance(fn_args, str) and fn_args:
+                        acc["function"]["arguments"] += fn_args
 
-                async for raw_line in response.aiter_lines():
-                    line = raw_line.strip()
-                    if not line or line.startswith(":"):
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-
-                    try:
-                        chunk_obj = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-
-                    choices = chunk_obj.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-
-                    reasoning_delta = delta.get("reasoning_content")
-                    if isinstance(reasoning_delta, str) and reasoning_delta:
-                        tokens = parser.feed_reasoning_field(reasoning_delta)
-                        await self._emit_parsed_tokens(
-                            tokens=tokens,
-                            turn_id=turn_id,
-                            turn_count=turn_count,
-                            max_turns=max_turns,
-                            thinking_mode=thinking_mode,
-                            assistant_chunks=assistant_chunks,
-                            emit=emit,
+        try:
+            async with managed_http_client(
+                self._http_client,
+                timeout=float(self._settings.llama_server_timeout_seconds),
+            ) as client:
+                async with client.stream(
+                    "POST",
+                    url,
+                    json=payload,
+                    headers={"Accept": "text/event-stream"},
+                ) as response:
+                    if response.status_code >= 400:
+                        body = await response.aread()
+                        raise RuntimeError(
+                            f"llama-server returned HTTP {response.status_code}: "
+                            f"{body.decode('utf-8', errors='replace')[:300]}"
                         )
 
-                    content_delta = delta.get("content")
-                    if isinstance(content_delta, str) and content_delta:
-                        tokens = parser.feed(content_delta)
-                        await self._emit_parsed_tokens(
-                            tokens=tokens,
-                            turn_id=turn_id,
-                            turn_count=turn_count,
-                            max_turns=max_turns,
-                            thinking_mode=thinking_mode,
-                            assistant_chunks=assistant_chunks,
-                            emit=emit,
-                        )
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or line.startswith(":"):
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
 
-                    raw_tool_calls = delta.get("tool_calls")
-                    if isinstance(raw_tool_calls, list):
-                        for tc_delta in raw_tool_calls:
-                            idx = int(tc_delta.get("index", 0))
-                            acc = tool_call_accumulators.setdefault(
-                                idx,
-                                {
-                                    "id": tc_delta.get("id") or f"call_{uuid.uuid4().hex[:10]}",
-                                    "type": "function",
-                                    "function": {"name": "", "arguments": ""},
-                                },
+                        try:
+                            chunk_obj = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+
+                        choices = chunk_obj.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+
+                        reasoning_delta = delta.get("reasoning_content")
+                        if isinstance(reasoning_delta, str) and reasoning_delta:
+                            tokens = parser.feed_reasoning_field(reasoning_delta)
+                            await self._emit_parsed_tokens(
+                                tokens=tokens,
+                                turn_id=turn_id,
+                                turn_count=turn_count,
+                                max_turns=max_turns,
+                                thinking_mode=thinking_mode,
+                                assistant_chunks=assistant_chunks,
+                                emit=emit,
                             )
-                            if tc_delta.get("id"):
-                                acc["id"] = tc_delta["id"]
-                            fn = tc_delta.get("function") or {}
-                            if fn.get("name"):
-                                acc["function"]["name"] += fn["name"]
-                            if fn.get("arguments"):
-                                acc["function"]["arguments"] += fn["arguments"]
+
+                        content_delta = delta.get("content")
+                        if isinstance(content_delta, str) and content_delta:
+                            if thinking_mode:
+                                tokens = parser.feed(content_delta)
+                            else:
+                                tokens = [ParsedStreamToken(kind="text", text=content_delta)]
+                            await self._emit_parsed_tokens(
+                                tokens=tokens,
+                                turn_id=turn_id,
+                                turn_count=turn_count,
+                                max_turns=max_turns,
+                                thinking_mode=thinking_mode,
+                                assistant_chunks=assistant_chunks,
+                                emit=emit,
+                            )
+
+                        _accumulate_tool_calls(delta.get("tool_calls"))
+        except httpx.ConnectError:
+            if not session.runtime_session_id:
+                raise
+            token = await self._get_valid_access_token(session)
+            completion = await self._colab_bridge.relay_remote_llama_chat_completion(
+                access_token=token,
+                runtime_session_id=session.runtime_session_id,
+                payload=payload,
+                runtime_endpoint=session.runtime_endpoint,
+                timeout_seconds=self._settings.llama_server_timeout_seconds,
+            )
+            choices = completion.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                reasoning = msg.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning:
+                    await self._emit_parsed_tokens(
+                        tokens=parser.feed_reasoning_field(reasoning),
+                        turn_id=turn_id,
+                        turn_count=turn_count,
+                        max_turns=max_turns,
+                        thinking_mode=thinking_mode,
+                        assistant_chunks=assistant_chunks,
+                        emit=emit,
+                    )
+                content = msg.get("content")
+                if isinstance(content, str) and content:
+                    tokens = (
+                        parser.feed(content)
+                        if thinking_mode
+                        else [ParsedStreamToken(kind="text", text=content)]
+                    )
+                    await self._emit_parsed_tokens(
+                        tokens=tokens,
+                        turn_id=turn_id,
+                        turn_count=turn_count,
+                        max_turns=max_turns,
+                        thinking_mode=thinking_mode,
+                        assistant_chunks=assistant_chunks,
+                        emit=emit,
+                    )
+                raw_calls = msg.get("tool_calls")
+                if isinstance(raw_calls, list):
+                    for idx, tc in enumerate(raw_calls):
+                        if isinstance(tc, dict):
+                            tc_with_idx = dict(tc)
+                            if tc_with_idx.get("index") is None:
+                                tc_with_idx["index"] = idx
+                            _accumulate_tool_calls([tc_with_idx])
 
         flushed = parser.flush()
         await self._emit_parsed_tokens(
@@ -580,30 +728,53 @@ class AgentEngine:
             )
             return json.dumps({"ok": False, "error": f"Invalid JSON arguments: {exc}"})
 
-        if fn_name in ("write_workspace_file", "read_file", "delete_file"):
-            return await self._handle_file_tool(
-                session=session,
-                prompt_event=prompt_event,
-                turn_id=turn_id,
-                tool_name=fn_name,
-                args=args,
-                timeout_seconds=timeout_seconds,
-                emit=emit,
-                request_approval=request_approval,
+        if not isinstance(args, dict):
+            await emit(
+                WsErrorEvent(
+                    code="invalid_tool_arguments",
+                    message=f"Tool arguments for {fn_name} must be a JSON object.",
+                    recoverable=True,
+                )
             )
+            return json.dumps({"ok": False, "error": "Tool arguments must be a JSON object."})
 
-        if fn_name == "execute_python_cell":
-            return await self._handle_execute_cell_tool(
-                session=session,
-                prompt_event=prompt_event,
-                turn_id=turn_id,
-                args=args,
-                timeout_seconds=timeout_seconds,
-                emit=emit,
-                request_approval=request_approval,
+        try:
+            if fn_name in ("write_workspace_file", "read_file", "delete_file"):
+                return await self._handle_file_tool(
+                    session=session,
+                    prompt_event=prompt_event,
+                    turn_id=turn_id,
+                    tool_name=fn_name,
+                    args=args,
+                    timeout_seconds=timeout_seconds,
+                    emit=emit,
+                    request_approval=request_approval,
+                )
+
+            if fn_name == "execute_python_cell":
+                return await self._handle_execute_cell_tool(
+                    session=session,
+                    prompt_event=prompt_event,
+                    turn_id=turn_id,
+                    args=args,
+                    timeout_seconds=timeout_seconds,
+                    emit=emit,
+                    request_approval=request_approval,
+                )
+
+            return json.dumps({"ok": False, "error": f"Unknown tool: {fn_name}"})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Tool execution failed for %s", fn_name)
+            await emit(
+                WsErrorEvent(
+                    code="tool_execution_error",
+                    message=f"Tool '{fn_name}' failed: {exc}",
+                    recoverable=True,
+                )
             )
-
-        return json.dumps({"ok": False, "error": f"Unknown tool: {fn_name}"})
+            return json.dumps({"ok": False, "error": str(exc)})
 
     async def _handle_file_tool(
         self,
@@ -701,8 +872,9 @@ class AgentEngine:
                 allowed_root=allowed_root,
             )
 
+        token = await self._get_valid_access_token(session)
         exec_result = await self._colab_bridge.execute_code(
-            access_token=session.access_token,
+            access_token=token,
             runtime_session_id=session.runtime_session_id,
             code=code,
             timeout_seconds=timeout_seconds,
@@ -731,7 +903,11 @@ class AgentEngine:
         request_approval: ApprovalRequester,
     ) -> str:
         code = str(args.get("code", ""))
-        cell_index = max(0, int(args.get("cell_index", 0)))
+        raw_cell_index = args.get("cell_index", 0)
+        try:
+            cell_index = max(0, int(raw_cell_index)) if raw_cell_index is not None else 0
+        except (ValueError, TypeError):
+            cell_index = 0
         if not code.strip():
             return json.dumps({"ok": False, "error": "Code cannot be empty."})
 
@@ -785,13 +961,15 @@ class AgentEngine:
         sandboxed_code = build_runtime_audit_wrapped_code(
             code,
             allow_drive_writes=(user_approved and risk.requires_drive_protection),
+            allow_process_exec=(user_approved and risk.requires_process_exec),
         )
 
         started = time.perf_counter()
         try:
+            token = await self._get_valid_access_token(session)
             exec_res: ColabExecutionResult = await asyncio.wait_for(
                 self._colab_bridge.execute_code(
-                    access_token=session.access_token,
+                    access_token=token,
                     runtime_session_id=session.runtime_session_id,
                     code=sandboxed_code,
                     timeout_seconds=timeout_seconds,
@@ -855,8 +1033,9 @@ class AgentEngine:
             allowed_root=allowed_root,
         )
         try:
+            token = await self._get_valid_access_token(session)
             res = await self._colab_bridge.execute_code(
-                access_token=session.access_token,
+                access_token=token,
                 runtime_session_id=session.runtime_session_id,
                 code=code,
                 timeout_seconds=15,

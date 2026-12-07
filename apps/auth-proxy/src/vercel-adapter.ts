@@ -16,15 +16,20 @@ function normalizeVercelHost(rawHost: string): string {
 
 /**
  * Build Auth Proxy Env from Vercel Serverless `process.env`.
- * If PUBLIC_CALLBACK_URL is omitted, automatically derives:
- *   https://${VERCEL_PROJECT_PRODUCTION_URL || VERCEL_URL}/auth/google/callback
+ * If PUBLIC_CALLBACK_URL is omitted, derives:
+ *   - Production (`VERCEL_ENV === "production"`): `VERCEL_PROJECT_PRODUCTION_URL || VERCEL_URL`
+ *   - Preview / non-production: `VERCEL_URL`
  * (falling back to the incoming request origin when running locally).
  */
 export function buildVercelEnv(rawEnv: ProcessEnvMap = readProcessEnv()): Env {
   let publicCallbackUrl = rawEnv.PUBLIC_CALLBACK_URL?.trim();
   if (!publicCallbackUrl) {
-    const vercelHost =
-      rawEnv.VERCEL_PROJECT_PRODUCTION_URL?.trim() || rawEnv.VERCEL_URL?.trim();
+    const vercelEnv = rawEnv.VERCEL_ENV?.trim();
+    const isProduction = vercelEnv === "production";
+    const vercelHost = isProduction
+      ? rawEnv.VERCEL_PROJECT_PRODUCTION_URL?.trim() || rawEnv.VERCEL_URL?.trim()
+      : rawEnv.VERCEL_URL?.trim() ||
+        (vercelEnv === undefined ? rawEnv.VERCEL_PROJECT_PRODUCTION_URL?.trim() : undefined);
     if (vercelHost) {
       publicCallbackUrl = `https://${normalizeVercelHost(vercelHost)}/auth/google/callback`;
     }

@@ -193,9 +193,14 @@ _WRITE_OR_DELETE_KEYWORDS = (
     "tee ",
     ">",
 )
-_RISKY_MODULES = frozenset({"subprocess", "shutil", "pathlib", "ctypes", "pty"})
+_RISKY_MODULES = frozenset({"subprocess", "shutil", "pathlib", "ctypes", "pty", "importlib"})
+_PROCESS_EXEC_MODULES = frozenset({"subprocess", "ctypes", "pty"})
 _RISKY_OS_ATTRS = frozenset(
     {
+        "open",
+        "truncate",
+        "mkdir",
+        "makedirs",
         "symlink",
         "link",
         "system",
@@ -212,11 +217,49 @@ _RISKY_OS_ATTRS = frozenset(
         "execl",
         "execle",
         "execlp",
+        "execlpe",
         "execv",
         "execve",
         "execvp",
+        "execvpe",
         "spawnl",
+        "spawnlp",
+        "spawnle",
+        "spawnlpe",
         "spawnv",
+        "spawnvp",
+        "spawnve",
+        "spawnvpe",
+        "posix_spawn",
+        "posix_spawnp",
+        "fork",
+        "forkpty",
+    }
+)
+_PROCESS_EXEC_ATTRS = frozenset(
+    {
+        "system",
+        "popen",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "spawnl",
+        "spawnlp",
+        "spawnle",
+        "spawnlpe",
+        "spawnv",
+        "spawnvp",
+        "spawnve",
+        "spawnvpe",
+        "posix_spawn",
+        "posix_spawnp",
+        "fork",
+        "forkpty",
     }
 )
 _RISKY_METHOD_NAMES = frozenset(
@@ -232,15 +275,33 @@ _RISKY_METHOD_NAMES = frozenset(
         "rmtree",
     }
 )
+_DYNAMIC_CALL_NAMES = frozenset(
+    {
+        "__import__",
+        "eval",
+        "exec",
+        "compile",
+        "getattr",
+        "setattr",
+        "delattr",
+        "vars",
+        "globals",
+    }
+)
 _SHELL_MAGIC_RE = re.compile(r"^\s*(?:!|%%(?:bash|sh|shell|script)|%(?:sx|system|cd)\b)", re.MULTILINE)
 
 
-def _extract_const_string(node: ast.AST) -> Optional[str]:
+def _extract_const_string(
+    node: ast.AST,
+    env: Optional[dict[str, str]] = None,
+) -> Optional[str]:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
+    if isinstance(node, ast.Name) and env is not None and node.id in env:
+        return env[node.id]
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _extract_const_string(node.left)
-        right = _extract_const_string(node.right)
+        left = _extract_const_string(node.left, env)
+        right = _extract_const_string(node.right, env)
         if left is not None and right is not None:
             return left + right
     if isinstance(node, ast.JoinedStr):
@@ -248,14 +309,41 @@ def _extract_const_string(node: ast.AST) -> Optional[str]:
         for value in node.values:
             if isinstance(value, ast.Constant) and isinstance(value.value, str):
                 parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue):
+                inner = _extract_const_string(value.value, env)
+                if inner is not None:
+                    parts.append(inner)
         return "".join(parts) if parts else None
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "join"
+        and len(node.args) == 1
+    ):
+        sep = _extract_const_string(node.func.value, env)
+        arg = node.args[0]
+        if sep is not None and isinstance(arg, (ast.List, ast.Tuple)):
+            elem_strs = [_extract_const_string(el, env) for el in arg.elts]
+            if elem_strs and all(s is not None for s in elem_strs):
+                return sep.join(s for s in elem_strs if s is not None)
     return None
 
 
 def _collect_static_strings(tree: ast.AST) -> list[str]:
     found: list[str] = []
+    env: dict[str, str] = {}
+
     for node in ast.walk(tree):
-        extracted = _extract_const_string(node)
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name):
+                val = _extract_const_string(node.value, env)
+                if val is not None:
+                    env[target.id] = val
+                    found.append(val)
+
+    for node in ast.walk(tree):
+        extracted = _extract_const_string(node, env)
         if extracted:
             found.append(extracted)
         if isinstance(node, ast.Call):
@@ -265,7 +353,19 @@ def _collect_static_strings(tree: ast.AST) -> list[str]:
             elif isinstance(node.func, ast.Name):
                 fn_name = node.func.id
             if fn_name in ("join", "Path", "PurePosixPath", "PosixPath"):
-                arg_strs = [s for a in node.args if (s := _extract_const_string(a)) is not None]
+                if fn_name == "join" and isinstance(node.func, ast.Attribute) and len(node.args) == 1:
+                    sep = _extract_const_string(node.func.value, env)
+                    arg = node.args[0]
+                    if sep is not None and isinstance(arg, (ast.List, ast.Tuple, ast.Set)):
+                        part_strs = [
+                            s
+                            for el in arg.elts
+                            if (s := _extract_const_string(el, env)) is not None
+                        ]
+                        if part_strs:
+                            found.append(sep.join(part_strs))
+                        continue
+                arg_strs = [s for a in node.args if (s := _extract_const_string(a, env)) is not None]
                 if arg_strs:
                     found.append("/".join(arg_strs))
     return found
@@ -319,6 +419,28 @@ class CodeRiskAssessment:
     risk_level: RiskLevel
     target_path: str
     reason: str
+    requires_process_exec: bool = False
+
+
+def _code_requests_process_exec(code: str, tree: Optional[ast.AST]) -> bool:
+    if _SHELL_MAGIC_RE.search(code):
+        return True
+    if tree is None:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] in _PROCESS_EXEC_MODULES:
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] in _PROCESS_EXEC_MODULES:
+                return True
+        elif isinstance(node, ast.Attribute) and node.attr in _PROCESS_EXEC_ATTRS:
+            return True
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in _DYNAMIC_CALL_NAMES:
+                return True
+    return False
 
 
 def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAssessment:
@@ -326,6 +448,13 @@ def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAss
     Layer-1 static & AST risk analysis for execute_python_cell.
     Always pairs with Layer-2 runtime sys.addaudithook enforcement on Colab.
     """
+    try:
+        tree: Optional[ast.AST] = ast.parse(code)
+    except SyntaxError:
+        tree = None
+
+    needs_proc_exec = _code_requests_process_exec(code, tree)
+
     if code_mutates_drive(code):
         return CodeRiskAssessment(
             requires_approval=True,
@@ -333,6 +462,7 @@ def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAss
             risk_level="critical",
             target_path=DRIVE_ROOT,
             reason="Code modifies or deletes files under /content/drive (mandatory Drive protection).",
+            requires_process_exec=needs_proc_exec,
         )
 
     lowered = code.lower()
@@ -344,6 +474,7 @@ def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAss
                 risk_level="high",
                 target_path=sensitive,
                 reason=f"Code references protected system path '{sensitive}'. Manual approval required.",
+                requires_process_exec=needs_proc_exec,
             )
 
     if _SHELL_MAGIC_RE.search(code):
@@ -353,12 +484,8 @@ def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAss
             risk_level="high",
             target_path=WORKSPACE_ROOT,
             reason="Cell uses IPython shell escape (! / %%bash / %sx). Manual approval required.",
+            requires_process_exec=True,
         )
-
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        tree = None
 
     if tree is not None:
         for s in _collect_static_strings(tree):
@@ -371,6 +498,7 @@ def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAss
                         risk_level="high",
                         target_path=sensitive,
                         reason=f"Code constructs protected path '{sensitive}'. Manual approval required.",
+                        requires_process_exec=needs_proc_exec,
                     )
 
         for node in ast.walk(tree):
@@ -384,6 +512,7 @@ def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAss
                             risk_level="high",
                             target_path=WORKSPACE_ROOT,
                             reason=f"Cell imports privileged OS/filesystem module '{top}'. Manual approval required.",
+                            requires_process_exec=(top in _PROCESS_EXEC_MODULES or needs_proc_exec),
                         )
             elif isinstance(node, ast.ImportFrom):
                 top = (node.module or "").split(".")[0]
@@ -394,6 +523,7 @@ def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAss
                         risk_level="high",
                         target_path=WORKSPACE_ROOT,
                         reason=f"Cell imports from privileged module '{top}'. Manual approval required.",
+                        requires_process_exec=(top in _PROCESS_EXEC_MODULES or needs_proc_exec),
                     )
             elif isinstance(node, ast.Attribute):
                 if node.attr in _RISKY_OS_ATTRS or node.attr in _RISKY_METHOD_NAMES:
@@ -403,15 +533,17 @@ def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAss
                         risk_level="high",
                         target_path=WORKSPACE_ROOT,
                         reason=f"Cell invokes filesystem/process operation '.{node.attr}()'. Manual approval required.",
+                        requires_process_exec=(node.attr in _PROCESS_EXEC_ATTRS or needs_proc_exec),
                     )
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id in ("__import__", "eval", "exec", "compile"):
+                if node.func.id in _DYNAMIC_CALL_NAMES:
                     return CodeRiskAssessment(
                         requires_approval=True,
                         requires_drive_protection=False,
                         risk_level="high",
                         target_path=WORKSPACE_ROOT,
-                        reason=f"Cell uses dynamic execution primitive '{node.func.id}()'. Manual approval required.",
+                        reason=f"Cell uses dynamic execution/introspection primitive '{node.func.id}()'. Manual approval required.",
+                        requires_process_exec=True,
                     )
 
     if autonomy_mode == "approved":
@@ -421,6 +553,7 @@ def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAss
             risk_level="medium",
             target_path=WORKSPACE_ROOT,
             reason="Execute Python cell on active Colab GPU runtime.",
+            requires_process_exec=needs_proc_exec,
         )
 
     return CodeRiskAssessment(
@@ -429,6 +562,7 @@ def assess_cell_code_risk(code: str, autonomy_mode: AutonomyMode) -> CodeRiskAss
         risk_level="low",
         target_path=WORKSPACE_ROOT,
         reason="Autonomous execution inside /content/workspace runtime sandbox.",
+        requires_process_exec=False,
     )
 
 
@@ -440,12 +574,13 @@ def build_safe_remote_file_code(
     content: Optional[str] = None,
 ) -> str:
     """
-    Generate remote Colab Python code that verifies os.path.realpath() and os.path.islink()
-    on the remote filesystem before reading, writing, deleting, or previewing files.
+    Generate remote Colab Python code that verifies os.path.realpath(), os.path.islink(),
+    and O_NOFOLLOW on the remote filesystem before reading, writing, deleting, or previewing files.
     """
     helper = (
         "import os\n"
         f"_root = os.path.realpath({allowed_root!r})\n"
+        "_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)\n"
         "def _in_root(_cand, _r):\n"
         "    return _cand == _r or _cand.startswith(_r + '/')\n"
         "def _assert_no_symlink_escape(_path, _r):\n"
@@ -465,13 +600,13 @@ def build_safe_remote_file_code(
         return (
             helper
             + f"_p = {canonical_path!r}\n"
-            + "if os.path.islink(_p):\n"
-            + "    raise PermissionError(f'Symlink preview forbidden: {_p}')\n"
+            + "_assert_no_symlink_escape(_p, _root)\n"
             + "if os.path.exists(_p) and os.path.isfile(_p):\n"
             + "    _real = os.path.realpath(_p)\n"
             + "    if not _in_root(_real, _root):\n"
             + "        raise PermissionError(f'Realpath escaped sandbox root {_root}: {_real}')\n"
-            + "    with open(_real, 'r', encoding='utf-8', errors='replace') as _f:\n"
+            + "    _fd = os.open(_real, os.O_RDONLY | _NOFOLLOW)\n"
+            + "    with os.fdopen(_fd, 'r', encoding='utf-8', errors='replace') as _f:\n"
             + "        print(_f.read())\n"
         )
 
@@ -479,40 +614,42 @@ def build_safe_remote_file_code(
         return (
             helper
             + f"_target = {canonical_path!r}\n"
-            + "if os.path.islink(_target):\n"
-            + "    raise PermissionError(f'Symlink read forbidden: {_target}')\n"
+            + "_assert_no_symlink_escape(_target, _root)\n"
             + "_real = os.path.realpath(_target)\n"
             + "if not _in_root(_real, _root):\n"
             + "    raise PermissionError(f'Realpath escaped sandbox root {_root}: {_real}')\n"
-            + "with open(_real, 'r', encoding='utf-8') as _f:\n"
+            + "_fd = os.open(_real, os.O_RDONLY | _NOFOLLOW)\n"
+            + "with os.fdopen(_fd, 'r', encoding='utf-8') as _f:\n"
             + "    print(_f.read())\n"
         )
 
     if operation == "write":
         text = "" if content is None else content
+        byte_count = len(text.encode("utf-8"))
         return (
             helper
             + f"_target = {canonical_path!r}\n"
-            + "if os.path.islink(_target):\n"
-            + "    raise PermissionError(f'Symlink write forbidden: {_target}')\n"
             + "_assert_no_symlink_escape(_target, _root)\n"
             + "_parent = os.path.dirname(_target)\n"
             + "_real_parent = os.path.realpath(_parent)\n"
             + "if not _in_root(_real_parent, _root):\n"
             + "    raise PermissionError(f'Parent directory escaped sandbox root {_root}: {_real_parent}')\n"
             + "os.makedirs(_parent, exist_ok=True)\n"
+            + "_assert_no_symlink_escape(_target, _root)\n"
             + "_real_target = os.path.realpath(_target)\n"
             + "if not _in_root(_real_target, _root):\n"
             + "    raise PermissionError(f'Target realpath escaped sandbox root {_root}: {_real_target}')\n"
-            + "with open(_real_target, 'w', encoding='utf-8') as _f:\n"
+            + "_fd = os.open(_real_target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o644)\n"
+            + "with os.fdopen(_fd, 'w', encoding='utf-8') as _f:\n"
             + f"    _f.write({text!r})\n"
-            + "print(f'Wrote {len(open(_real_target, encoding=\"utf-8\").read())} chars to {_real_target}')\n"
+            + f"print(f'Wrote {byte_count} bytes to {{_real_target}}')\n"
         )
 
     # delete
     return (
         helper
         + f"_target = {canonical_path!r}\n"
+        + "_assert_no_symlink_escape(_target, _root)\n"
         + "_parent = os.path.dirname(_target)\n"
         + "_real_parent = os.path.realpath(_parent)\n"
         + "if not _in_root(_real_parent, _root):\n"
@@ -520,8 +657,6 @@ def build_safe_remote_file_code(
         + "_real_target = os.path.realpath(_target)\n"
         + "if not _in_root(_real_target, _root):\n"
         + "    raise PermissionError(f'Delete target realpath escaped sandbox root {_root}: {_real_target}')\n"
-        + "if os.path.islink(_target):\n"
-        + "    raise PermissionError(f'Symlink delete forbidden: {_target}')\n"
         + "os.remove(_real_target)\n"
         + "print(f'Deleted {_real_target}')\n"
     )
@@ -531,64 +666,124 @@ def build_runtime_audit_wrapped_code(
     code: str,
     *,
     allow_drive_writes: bool = False,
+    allow_process_exec: bool = False,
 ) -> str:
     """
-    Layer-2 runtime defense: wrap user Python cell execution with a `sys.addaudithook`
-    sandbox guard enforcing realpath containment under /content/workspace (and /content/drive
-    only when explicitly approved by the user).
+    Layer-2 runtime defense: wrap user Python cell execution inside a private factory
+    closure installing at most ONE kernel-lifetime `sys.addaudithook` guard (keyed via
+    a non-modifiable sentinel) and executing untrusted code in a fresh isolated namespace.
     """
-    allowed_roots = [WORKSPACE_ROOT]
-    if allow_drive_writes:
-        allowed_roots.append(DRIVE_ROOT)
+    extra_roots = [DRIVE_ROOT] if allow_drive_writes else []
 
     return (
-        "import os as _sb_os, sys as _sb_sys\n"
-        f"_SB_ALLOWED_ROOTS = tuple(_sb_os.path.realpath(_r) for _r in {allowed_roots!r})\n"
-        "_SB_FORBIDDEN_PATHS = ('/tmp/agent_last_activity.ts', '/content/runtime_scripts')\n"
-        "_SB_WRITE_FLAGS = (\n"
-        "    getattr(_sb_os, 'O_WRONLY', 1)\n"
-        "    | getattr(_sb_os, 'O_RDWR', 2)\n"
-        "    | getattr(_sb_os, 'O_CREAT', 64)\n"
-        "    | getattr(_sb_os, 'O_TRUNC', 512)\n"
-        "    | getattr(_sb_os, 'O_APPEND', 1024)\n"
-        ")\n"
-        "def _sb_in_allowed(_raw_path):\n"
-        "    if not isinstance(_raw_path, (str, bytes, _sb_os.PathLike)):\n"
-        "        return True\n"
-        "    _p_str = _sb_os.fsdecode(_raw_path)\n"
-        "    _real = _sb_os.path.realpath(_p_str)\n"
-        "    for _forb in _SB_FORBIDDEN_PATHS:\n"
-        "        if _real == _forb or _real.startswith(_forb + '/'):\n"
-        "            return False\n"
-        "    for _root in _SB_ALLOWED_ROOTS:\n"
-        "        if _real == _root or _real.startswith(_root + '/'):\n"
-        "            return True\n"
-        "    return False\n"
-        "_SB_ACTIVE = [True]\n"
-        "def _sb_audit_hook(_event, _args):\n"
-        "    if not _SB_ACTIVE[0]:\n"
-        "        return\n"
-        "    if _event == 'open':\n"
-        "        _path, _mode, _flags = _args[0], _args[1], _args[2]\n"
-        "        _is_write = (\n"
-        "            (isinstance(_mode, str) and any(_ch in _mode for _ch in ('w', 'a', 'x', '+')))\n"
-        "            or (isinstance(_flags, int) and bool(_flags & _SB_WRITE_FLAGS))\n"
+        "def _sb_run_cell():\n"
+        "    import os as _sb_os, sys as _sb_sys\n"
+        "    _SENTINEL_NAME = '_colab_agent_sandbox_runner'\n"
+        "    _runner = getattr(_sb_sys, _SENTINEL_NAME, None)\n"
+        "    if _runner is None:\n"
+        f"        _ws_root = _sb_os.path.realpath({WORKSPACE_ROOT!r})\n"
+        "        _forb_paths = (\n"
+        "            _sb_os.path.realpath('/tmp/agent_last_activity.ts'),\n"
+        "            _sb_os.path.realpath('/content/runtime_scripts'),\n"
         "        )\n"
-        "        if _is_write and not _sb_in_allowed(_path):\n"
-        "            raise PermissionError(f'Runtime sandbox blocked write outside workspace: {_path}')\n"
-        "    elif _event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.mkdir', 'os.chmod', 'os.chown', 'os.truncate'):\n"
-        "        if _args and not _sb_in_allowed(_args[0]):\n"
-        "            raise PermissionError(f'Runtime sandbox blocked {_event} outside workspace: {_args[0]}')\n"
-        "    elif _event in ('os.rename', 'os.replace', 'os.symlink', 'os.link'):\n"
-        "        for _p in _args[:2]:\n"
-        "            if not _sb_in_allowed(_p):\n"
-        "                raise PermissionError(f'Runtime sandbox blocked {_event} outside workspace: {_p}')\n"
-        "    elif _event in ('subprocess.Popen', 'os.system', 'os.popen', 'os.exec'):\n"
-        f"        if not {bool(allow_drive_writes)!r}:\n"
-        "            raise PermissionError(f'Runtime sandbox blocked unapproved process execution: {_event}')\n"
-        "_sb_sys.addaudithook(_sb_audit_hook)\n"
+        "        _write_flags = (\n"
+        "            getattr(_sb_os, 'O_WRONLY', 1)\n"
+        "            | getattr(_sb_os, 'O_RDWR', 2)\n"
+        "            | getattr(_sb_os, 'O_CREAT', 64)\n"
+        "            | getattr(_sb_os, 'O_TRUNC', 512)\n"
+        "            | getattr(_sb_os, 'O_APPEND', 1024)\n"
+        "        )\n"
+        "        _dir_fd_indices = {\n"
+        "            'os.remove': (1,),\n"
+        "            'os.unlink': (1,),\n"
+        "            'os.rmdir': (1,),\n"
+        "            'os.mkdir': (2,),\n"
+        "            'os.chmod': (2,),\n"
+        "            'os.chown': (3,),\n"
+        "            'os.symlink': (2,),\n"
+        "            'os.rename': (2, 3),\n"
+        "            'os.replace': (2, 3),\n"
+        "            'os.link': (2, 3),\n"
+        "        }\n"
+        "        _state = {'active': False, 'extra_roots': (), 'allow_proc': False}\n"
+        "\n"
+        "        def _in_allowed(_raw_path):\n"
+        "            if not isinstance(_raw_path, (str, bytes, _sb_os.PathLike)):\n"
+        "                return True\n"
+        "            _p_str = _sb_os.fsdecode(_raw_path)\n"
+        "            _real = _sb_os.path.realpath(_p_str)\n"
+        "            for _forb in _forb_paths:\n"
+        "                if _real == _forb or _real.startswith(_forb + '/'):\n"
+        "                    return False\n"
+        "            if _real == _ws_root or _real.startswith(_ws_root + '/'):\n"
+        "                return True\n"
+        "            for _root in _state['extra_roots']:\n"
+        "                if _real == _root or _real.startswith(_root + '/'):\n"
+        "                    return True\n"
+        "            return False\n"
+        "\n"
+        "        def _check_dir_fds(_event, _args):\n"
+        "            for _idx in _dir_fd_indices.get(_event, ()):\n"
+        "                if _idx < len(_args):\n"
+        "                    _fd = _args[_idx]\n"
+        "                    if isinstance(_fd, int) and _fd >= 0:\n"
+        "                        raise PermissionError(f'Runtime sandbox blocked dir_fd on {_event}: {_fd}')\n"
+        "\n"
+        "        def _audit_hook(_event, _args):\n"
+        "            if not _state['active']:\n"
+        "                return\n"
+        "            if _event == 'open':\n"
+        "                _path, _mode, _flags = _args[0], _args[1], _args[2]\n"
+        "                _is_write = (\n"
+        "                    (isinstance(_mode, str) and any(_ch in _mode for _ch in ('w', 'a', 'x', '+')))\n"
+        "                    or (isinstance(_flags, int) and bool(_flags & _write_flags))\n"
+        "                )\n"
+        "                if _is_write and not _in_allowed(_path):\n"
+        "                    raise PermissionError(f'Runtime sandbox blocked write outside workspace: {_path}')\n"
+        "            elif _event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.mkdir', 'os.chmod', 'os.chown', 'os.truncate'):\n"
+        "                _check_dir_fds(_event, _args)\n"
+        "                if _args and not _in_allowed(_args[0]):\n"
+        "                    raise PermissionError(f'Runtime sandbox blocked {_event} outside workspace: {_args[0]}')\n"
+        "            elif _event in ('os.rename', 'os.replace', 'os.symlink', 'os.link'):\n"
+        "                _check_dir_fds(_event, _args)\n"
+        "                for _p in _args[:2]:\n"
+        "                    if not _in_allowed(_p):\n"
+        "                        raise PermissionError(f'Runtime sandbox blocked {_event} outside workspace: {_p}')\n"
+        "            elif (\n"
+        "                _event in ('subprocess.Popen', 'os.system', 'os.popen', 'os.exec', 'os.posix_spawn', 'os.posix_spawnp', 'os.fork', 'os.forkpty')\n"
+        "                or _event.startswith(('os.exec', 'os.spawn', 'os.posix_spawn', 'ctypes.'))\n"
+        "            ):\n"
+        "                if not _state['allow_proc']:\n"
+        "                    raise PermissionError(f'Runtime sandbox blocked unapproved process/FFI execution: {_event}')\n"
+        "\n"
+        "        class _SandboxSentinel:\n"
+        "            __slots__ = ()\n"
+        "            def __call__(self, _cell_code, _extra_roots, _allow_proc):\n"
+        "                if _state['active']:\n"
+        "                    raise PermissionError('Nested sandbox execution is forbidden.')\n"
+        "                _state['extra_roots'] = tuple(_sb_os.path.realpath(_r) for _r in _extra_roots)\n"
+        "                _state['allow_proc'] = bool(_allow_proc)\n"
+        "                _state['active'] = True\n"
+        "                _cell_ns = {'__name__': '__main__', '__builtins__': __builtins__}\n"
+        "                try:\n"
+        "                    exec(compile(_cell_code, '<colab_cell>', 'exec'), _cell_ns, _cell_ns)\n"
+        "                finally:\n"
+        "                    _state['active'] = False\n"
+        "                    _state['extra_roots'] = ()\n"
+        "                    _state['allow_proc'] = False\n"
+        "            def __setattr__(self, _k, _v):\n"
+        "                raise PermissionError('Sandbox sentinel is immutable.')\n"
+        "            def __delattr__(self, _k):\n"
+        "                raise PermissionError('Sandbox sentinel is immutable.')\n"
+        "\n"
+        "        _runner = _SandboxSentinel()\n"
+        "        _sb_sys.addaudithook(_audit_hook)\n"
+        "        setattr(_sb_sys, _SENTINEL_NAME, _runner)\n"
+        "\n"
+        f"    return _runner({code!r}, {extra_roots!r}, {bool(allow_process_exec)!r})\n"
+        "\n"
         "try:\n"
-        f"    exec(compile({code!r}, '<colab_cell>', 'exec'), globals(), globals())\n"
+        "    _sb_run_cell()\n"
         "finally:\n"
-        "    _SB_ACTIVE[0] = False\n"
+        "    del _sb_run_cell\n"
     )

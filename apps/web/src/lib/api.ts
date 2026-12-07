@@ -20,6 +20,25 @@ import {
 
 const DEFAULT_API_URL = "http://localhost:8000";
 const DEFAULT_WS_URL = "ws://localhost:8000/ws/agent";
+const DEFAULT_AUTH_PROXY_ORIGIN = "https://auth-proxy-steel.vercel.app";
+const REFRESH_COOLDOWN_MS = 2000;
+
+const NO_REFRESH_AUTH_PATHS = new Set<string>([
+  API_ROUTES.AUTH_REFRESH,
+  API_ROUTES.AUTH_LOGIN,
+  API_ROUTES.AUTH_LOGOUT,
+  API_ROUTES.AUTH_CALLBACK,
+]);
+
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized === "[::1]" ||
+    normalized === "::1"
+  );
+}
 
 function alignLoopbackUrl(rawUrl: string): string {
   if (typeof window === "undefined") {
@@ -29,13 +48,12 @@ function alignLoopbackUrl(rawUrl: string): string {
     const parsed = new URL(rawUrl);
     const pageHost = window.location.hostname;
     const targetHost = parsed.hostname;
-    if (
-      (pageHost === "localhost" || pageHost === "127.0.0.1") &&
-      (targetHost === "localhost" || targetHost === "127.0.0.1") &&
-      pageHost !== targetHost
-    ) {
-      parsed.hostname = pageHost;
-      return parsed.toString();
+    if (isLoopbackHost(pageHost) && isLoopbackHost(targetHost)) {
+      const formattedPageHost = pageHost === "::1" ? "[::1]" : pageHost;
+      if (formattedPageHost.toLowerCase() !== targetHost.toLowerCase()) {
+        parsed.hostname = formattedPageHost;
+        return parsed.toString();
+      }
     }
     return rawUrl;
   } catch {
@@ -110,14 +128,94 @@ async function parseErrorDetail(response: Response): Promise<string> {
 }
 
 let refreshInFlightPromise: Promise<TokenRefreshResponse> | null = null;
+let lastRefreshSuccess: { response: TokenRefreshResponse; at: number } | null =
+  null;
 
 function ensureTokenRefreshed(): Promise<TokenRefreshResponse> {
+  const now = Date.now();
+  if (
+    lastRefreshSuccess &&
+    lastRefreshSuccess.response.ok &&
+    now - lastRefreshSuccess.at < REFRESH_COOLDOWN_MS
+  ) {
+    return Promise.resolve(lastRefreshSuccess.response);
+  }
   if (!refreshInFlightPromise) {
-    refreshInFlightPromise = refreshAuthToken().finally(() => {
-      refreshInFlightPromise = null;
-    });
+    refreshInFlightPromise = apiFetch<TokenRefreshResponse>(
+      API_ROUTES.AUTH_REFRESH,
+      { method: "POST" }
+    )
+      .then((res) => {
+        if (res.ok) {
+          lastRefreshSuccess = { response: res, at: Date.now() };
+        }
+        return res;
+      })
+      .finally(() => {
+        refreshInFlightPromise = null;
+      });
   }
   return refreshInFlightPromise;
+}
+
+function getAllowedHttpsAuthOrigins(): Set<string> {
+  const origins = new Set<string>([
+    "https://accounts.google.com",
+    DEFAULT_AUTH_PROXY_ORIGIN,
+  ]);
+  const configuredProxy = process.env.NEXT_PUBLIC_AUTH_PROXY_URL?.trim();
+  if (configuredProxy) {
+    try {
+      const parsed = new URL(configuredProxy);
+      if (parsed.protocol === "https:") {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed optional override
+    }
+  }
+  try {
+    const apiParsed = new URL(getApiBaseUrl());
+    if (apiParsed.protocol === "https:") {
+      origins.add(apiParsed.origin);
+    }
+  } catch {
+    // Ignore
+  }
+  return origins;
+}
+
+function validateAuthorizationUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new ApiError(400, "Geçersiz OAuth yönlendirme URL'si.");
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new ApiError(400, "Güvenli olmayan OAuth yönlendirme kimlik bilgisi.");
+  }
+
+  if (parsed.protocol === "https:") {
+    const allowedOrigins = getAllowedHttpsAuthOrigins();
+    if (!allowedOrigins.has(parsed.origin)) {
+      throw new ApiError(
+        400,
+        `Güvenilmeyen OAuth yönlendirme kaynağı: ${parsed.origin}`
+      );
+    }
+    return parsed.toString();
+  }
+
+  if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
+    return parsed.toString();
+  }
+
+  throw new ApiError(
+    400,
+    `İzin verilmeyen OAuth yönlendirme protokolü: ${parsed.protocol}`
+  );
 }
 
 async function apiFetch<T>(
@@ -138,10 +236,11 @@ async function apiFetch<T>(
     cache: "no-store",
   });
 
+  const pathname = path.split("?")[0];
   if (
     response.status === 401 &&
     !hasRetriedAfterRefresh &&
-    !path.startsWith("/auth/")
+    !NO_REFRESH_AUTH_PATHS.has(pathname)
   ) {
     const originalDetail = await parseErrorDetail(response);
     try {
@@ -194,7 +293,7 @@ export async function startGoogleLogin(): Promise<string> {
   if (contentType.includes("application/json")) {
     const payload = (await response.json()) as OAuthLoginUrlResponse;
     if (payload.authorization_url) {
-      return payload.authorization_url;
+      return validateAuthorizationUrl(payload.authorization_url);
     }
   }
 
@@ -206,12 +305,11 @@ export async function fetchMe(): Promise<UserProfile> {
 }
 
 export async function refreshAuthToken(): Promise<TokenRefreshResponse> {
-  return apiFetch<TokenRefreshResponse>(API_ROUTES.AUTH_REFRESH, {
-    method: "POST",
-  });
+  return ensureTokenRefreshed();
 }
 
 export async function logout(): Promise<LogoutResponse> {
+  lastRefreshSuccess = null;
   return apiFetch<LogoutResponse>(API_ROUTES.AUTH_LOGOUT, { method: "POST" });
 }
 

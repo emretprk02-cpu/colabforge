@@ -56,12 +56,30 @@ export function IdeShell() {
     user,
   ]);
 
-  // Smooth 1-second local countdown synced with backend remaining_seconds
+  // Smooth 1-second local countdown using wall-clock delta so background tab throttling never drifts
   useEffect(() => {
-    const timer = setInterval(() => {
-      useIdeStore.getState().tickCountdown();
-    }, 1000);
-    return () => clearInterval(timer);
+    let lastTickTs = Date.now();
+    const syncElapsed = () => {
+      const now = Date.now();
+      const elapsedSeconds = Math.floor((now - lastTickTs) / 1000);
+      if (elapsedSeconds >= 1) {
+        lastTickTs += elapsedSeconds * 1000;
+        useIdeStore.getState().tickCountdown(elapsedSeconds);
+      }
+    };
+
+    const timer = setInterval(syncElapsed, 1000);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        syncElapsed();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, []);
 
   // Periodic runtime status reconciliation every 30s

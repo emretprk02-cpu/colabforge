@@ -96,7 +96,8 @@ def build_runtime_bootstrap_code(
       1. Creates /content/workspace, /content/models, and /content/runtime_scripts.
       2. Decodes and atomically writes each runtime script with 0755 permissions.
       3. Spawns watchdog_daemon.py --spawn as an independent OS daemon with
-         WATCHDOG_SHARED_SECRET passed via environment (never CLI args).
+         WATCHDOG_SHARED_SECRET decoded via a 0600 temp file into subprocess env
+         (never CLI args or persistent IPython globals).
     """
     encoded_map = {
         name: base64.b64encode(content).decode("ascii")
@@ -104,48 +105,75 @@ def build_runtime_bootstrap_code(
     }
     clean_callback = (backend_callback_url or "").strip().rstrip("/")
     should_spawn_watchdog = bool(clean_callback and _is_valid_watchdog_secret(watchdog_secret))
+    secret_b64 = (
+        base64.b64encode(watchdog_secret.strip().encode("utf-8")).decode("ascii")
+        if should_spawn_watchdog and watchdog_secret is not None
+        else ""
+    )
 
     lines = [
-        "import base64, os, subprocess, sys",
-        "for _d in ('/content/workspace', '/content/models', '/content/runtime_scripts'):",
-        "    os.makedirs(_d, exist_ok=True)",
-        f"_SCRIPTS_B64 = {encoded_map!r}",
-        "for _name, _b64 in _SCRIPTS_B64.items():",
-        "    _dst = os.path.join('/content/runtime_scripts', _name)",
-        "    _tmp = _dst + '.tmp'",
-        "    with open(_tmp, 'wb') as _f:",
-        "        _f.write(base64.b64decode(_b64.encode('ascii')))",
-        "    os.chmod(_tmp, 0o755)",
-        "    os.replace(_tmp, _dst)",
+        "def _colab_bootstrap_runtime():",
+        "    import base64, os, subprocess, sys, tempfile",
+        "    for _d in ('/content/workspace', '/content/models', '/content/runtime_scripts'):",
+        "        os.makedirs(_d, exist_ok=True)",
+        f"    _SCRIPTS_B64 = {encoded_map!r}",
+        "    for _name, _b64 in _SCRIPTS_B64.items():",
+        "        _dst = os.path.join('/content/runtime_scripts', _name)",
+        "        _tmp = _dst + '.tmp'",
+        "        with open(_tmp, 'wb') as _f:",
+        "            _f.write(base64.b64decode(_b64.encode('ascii')))",
+        "        os.chmod(_tmp, 0o755)",
+        "        os.replace(_tmp, _dst)",
     ]
 
-    if should_spawn_watchdog and watchdog_secret is not None:
+    if should_spawn_watchdog and secret_b64:
         lines.extend(
             [
-                "_wd_env = dict(os.environ)",
-                f"_wd_env['WATCHDOG_SHARED_SECRET'] = {watchdog_secret.strip()!r}",
-                f"_wd_env['COLAB_AGENT_BACKEND_URL'] = {clean_callback!r}",
-                "_wd_proc = subprocess.run(",
-                "    [",
-                "        sys.executable,",
-                "        '/content/runtime_scripts/watchdog_daemon.py',",
-                "        '--spawn',",
-                "        '--restart',",
-                f"        '--backend-url', {clean_callback!r},",
-                "        '--json',",
-                "    ],",
-                "    env=_wd_env,",
-                "    capture_output=True,",
-                "    text=True,",
-                ")",
-                "if _wd_proc.stdout: sys.stdout.write(_wd_proc.stdout)",
-                "if _wd_proc.stderr: sys.stderr.write(_wd_proc.stderr)",
-                "if _wd_proc.returncode != 0: raise SystemExit(_wd_proc.returncode)",
+                f"    _secret_b64 = {secret_b64!r}",
+                "    _secret_path = None",
+                "    _wd_env = dict(os.environ)",
+                "    try:",
+                "        _fd, _secret_path = tempfile.mkstemp(prefix='.wd_sec_')",
+                "        os.chmod(_secret_path, 0o600)",
+                "        with os.fdopen(_fd, 'wb') as _sf:",
+                "            _sf.write(base64.b64decode(_secret_b64.encode('ascii')))",
+                "        with open(_secret_path, 'r', encoding='utf-8') as _rf:",
+                "            _wd_env['WATCHDOG_SHARED_SECRET'] = _rf.read()",
+                f"        _wd_env['COLAB_AGENT_BACKEND_URL'] = {clean_callback!r}",
+                "        _wd_proc = subprocess.run(",
+                "            [",
+                "                sys.executable,",
+                "                '/content/runtime_scripts/watchdog_daemon.py',",
+                "                '--spawn',",
+                "                '--restart',",
+                f"                '--backend-url', {clean_callback!r},",
+                "                '--json',",
+                "            ],",
+                "            env=_wd_env,",
+                "            capture_output=True,",
+                "            text=True,",
+                "        )",
+                "        if _wd_proc.stdout: sys.stdout.write(_wd_proc.stdout)",
+                "        if _wd_proc.stderr: sys.stderr.write(_wd_proc.stderr)",
+                "        if _wd_proc.returncode != 0: raise SystemExit(_wd_proc.returncode)",
+                "    finally:",
+                "        _wd_env.pop('WATCHDOG_SHARED_SECRET', None)",
+                "        del _wd_env, _secret_b64",
+                "        if _secret_path and os.path.exists(_secret_path):",
+                "            os.unlink(_secret_path)",
             ]
         )
     else:
-        lines.append("print('runtime_scripts bootstrapped successfully')")
+        lines.append("    print('runtime_scripts bootstrapped successfully')")
 
+    lines.extend(
+        [
+            "try:",
+            "    _colab_bootstrap_runtime()",
+            "finally:",
+            "    del _colab_bootstrap_runtime",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -158,12 +186,14 @@ def _is_ip_literal(hostname: str) -> bool:
         return False
 
 
-def _parse_strict_https_origin(url: str) -> tuple[str, str, int]:
+def _parse_strict_https_endpoint(url: str) -> tuple[str, str, int, str]:
     parsed = urlparse(url.strip())
     if parsed.scheme.lower() != "https":
         raise ValueError(f"Colab MCP endpoint must use https:// scheme: {url!r}")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError(f"Userinfo ('@') is forbidden in Colab MCP endpoint: {url!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"Query strings and fragments are forbidden in Colab MCP endpoint: {url!r}")
     hostname = (parsed.hostname or "").lower().rstrip(".")
     if not hostname:
         raise ValueError(f"Missing hostname in Colab MCP endpoint: {url!r}")
@@ -180,7 +210,8 @@ def _parse_strict_https_origin(url: str) -> tuple[str, str, int]:
         port = parsed.port or 443
     except ValueError as exc:
         raise ValueError(f"Invalid port in Colab MCP endpoint: {url!r}") from exc
-    return ("https", hostname, port)
+    path = parsed.path.rstrip("/") or "/"
+    return ("https", hostname, port, path)
 
 
 def validate_mcp_endpoint(
@@ -189,12 +220,18 @@ def validate_mcp_endpoint(
 ) -> str:
     """
     Prevent SSRF & Bearer token exfiltration by enforcing a strict HTTPS allowlist
-    for Colab MCP endpoints (official colaboratory.googleapis.com or configured origin).
+    for Colab MCP endpoints (official colaboratory.googleapis.com/mcp or configured origin/path).
     """
     allowed_origins: set[tuple[str, str, int]] = {("https", TRUSTED_COLAB_MCP_HOST, 443)}
+    allowed_paths: set[str] = {"/mcp"}
     if configured_mcp_url and configured_mcp_url.strip():
         try:
-            allowed_origins.add(_parse_strict_https_origin(configured_mcp_url))
+            cfg_scheme, cfg_host, cfg_port, cfg_path = _parse_strict_https_endpoint(
+                configured_mcp_url
+            )
+            allowed_origins.add((cfg_scheme, cfg_host, cfg_port))
+            if cfg_path != "/":
+                allowed_paths.add(cfg_path)
         except ValueError as exc:
             raise ValueError(f"Configured COLAB_MCP_URL is invalid: {exc}") from exc
 
@@ -202,11 +239,15 @@ def validate_mcp_endpoint(
     if not candidate:
         raise ValueError("Colab MCP endpoint cannot be empty.")
 
-    origin = _parse_strict_https_origin(candidate)
-    if origin not in allowed_origins:
+    scheme, host, port, path = _parse_strict_https_endpoint(candidate)
+    if (scheme, host, port) not in allowed_origins:
         raise ValueError(
-            f"Untrusted Colab runtime_endpoint origin '{origin[1]}'. "
+            f"Untrusted Colab runtime_endpoint origin '{host}'. "
             f"Only '{TRUSTED_COLAB_MCP_HOST}' or configured COLAB_MCP_URL is permitted."
+        )
+    if path not in allowed_paths:
+        raise ValueError(
+            f"Untrusted Colab runtime_endpoint path '{path}'. Only '/mcp' is permitted."
         )
     return candidate
 
@@ -645,7 +686,9 @@ class ColabBridge:
         timeout_seconds: float = 60.0,
     ) -> dict[str, Any]:
         target_url = self._validate_mcp_endpoint(endpoint)
-        auth_token = self._settings.colab_auth_token.strip() or access_token
+        auth_token = (access_token or "").strip() or self._settings.colab_auth_token.strip()
+        if not auth_token:
+            raise ColabBridgeError("Missing Colab OAuth access token.")
         headers = {
             "Authorization": f"Bearer {auth_token}",
             "Content-Type": "application/json",
@@ -696,8 +739,9 @@ class ColabBridge:
                 timeout=timeout_seconds,
             )
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
             elapsed = int((time.perf_counter() - started) * 1000)
             return ColabExecutionResult(
                 status="timeout",
@@ -707,6 +751,11 @@ class ColabBridge:
                 duration_ms=elapsed,
                 timed_out=True,
             )
+        except BaseException:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
 
         elapsed = int((time.perf_counter() - started) * 1000)
         stdout_text = stdout_bytes.decode("utf-8", errors="replace")
@@ -880,12 +929,32 @@ class ColabBridge:
         requested_accelerator = validate_accelerator(accelerator)
         requested_shape = shape
         runtime_session_id: Optional[str] = None
+        runtime_name: Optional[str] = None
+        created_new_runtime = False
         provisioned_accelerator: Optional[str] = None
         provisioned_shape: Optional[RuntimeShape] = None
         fallback_notice: Optional[str] = None
         mcp_error: Optional[Exception] = None
         mcp_reason: Optional[ColabUnavailableReason] = None
         tried_specs: list[str] = []
+
+        async def _cleanup_created_runtime() -> None:
+            if not created_new_runtime or not runtime_name:
+                return
+            try:
+                await self._call_mcp_tool(
+                    tool_name="delete_runtime",
+                    arguments={"name": runtime_name, "allowMissing": True},
+                    access_token=access_token,
+                    endpoint=endpoint,
+                    timeout_seconds=20.0,
+                )
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "Failed to delete orphaned runtime '%s' after start failure: %s",
+                    runtime_name,
+                    cleanup_exc,
+                )
 
         try:
             listed = await self._call_mcp_tool(
@@ -895,7 +964,6 @@ class ColabBridge:
                 endpoint=endpoint,
                 timeout_seconds=30.0,
             )
-            runtime_name: Optional[str] = None
             raw_runtimes = listed.get("runtimes") or []
             if isinstance(raw_runtimes, list):
                 for rt in raw_runtimes:
@@ -980,6 +1048,7 @@ class ColabBridge:
                 if not created_name:
                     raise ColabBridgeError("Colab MCP create_runtime response missing runtime 'name'.")
                 runtime_name = str(created_name)
+                created_new_runtime = True
                 provisioned_accelerator = str(chosen_spec["accelerator"])
                 provisioned_shape = _normalize_shape(chosen_spec["shape"])
 
@@ -1005,10 +1074,18 @@ class ColabBridge:
                 raise ColabBridgeError("Colab MCP create_session response missing session 'name'.")
             runtime_session_id = str(session_name)
         except ColabRuntimeUnavailableError:
+            await _cleanup_created_runtime()
             raise
         except Exception as exc:
+            await _cleanup_created_runtime()
             mcp_error = exc
             mcp_reason = _classify_mcp_error_reason(exc)
+            if mcp_reason in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+                raise self._build_unavailable_error(
+                    reason=mcp_reason,
+                    tried_specs=tried_specs,
+                    raw_error=str(exc),
+                ) from exc
 
         if runtime_session_id is None:
             cli_bin = shutil.which(self._settings.colab_cli_bin)
@@ -1042,11 +1119,15 @@ class ColabBridge:
                     f"Google Colab GPU runtime bağlantısı kurulamadı: {mcp_error}"
                 ) from mcp_error
 
-        gpu = await self.query_gpu_info(
-            access_token=access_token,
-            runtime_session_id=runtime_session_id,
-            runtime_endpoint=endpoint,
-        )
+        try:
+            gpu = await self.query_gpu_info(
+                access_token=access_token,
+                runtime_session_id=runtime_session_id,
+                runtime_endpoint=endpoint,
+            )
+        except Exception:
+            await _cleanup_created_runtime()
+            raise
         system_ram_total_gb = await self.query_system_ram_gb(
             access_token=access_token,
             runtime_session_id=runtime_session_id,
@@ -1070,7 +1151,9 @@ class ColabBridge:
         code: str,
         timeout_seconds: int = 300,
         runtime_endpoint: Optional[str] = None,
+        _allow_cli_fallback: bool = True,
     ) -> ColabExecutionResult:
+        validated_endpoint = self._validate_mcp_endpoint(runtime_endpoint)
         started = time.perf_counter()
 
         async def _dispatch() -> ColabExecutionResult:
@@ -1089,7 +1172,7 @@ class ColabBridge:
                     tool_name="execute_code",
                     arguments=exec_args,
                     access_token=access_token,
-                    endpoint=runtime_endpoint,
+                    endpoint=validated_endpoint,
                     timeout_seconds=float(timeout_seconds) + 5.0,
                 )
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -1113,7 +1196,8 @@ class ColabBridge:
                     exit_code = 1
                     status_val: Literal["ok", "error", "timeout", "cancelled"] = "error"
                 else:
-                    exit_code = int(res.get("exit_code", 0))
+                    raw_exit = res.get("exit_code")
+                    exit_code = int(raw_exit) if raw_exit is not None else 0
                     raw_status = res.get("status")
                     if raw_status in ("ok", "error", "timeout", "cancelled"):
                         status_val = raw_status
@@ -1122,15 +1206,26 @@ class ColabBridge:
                             "timeout" if timed_out else ("ok" if exit_code == 0 else "error")
                         )
 
+                raw_duration = res.get("duration_ms")
+                duration_ms = int(raw_duration) if raw_duration is not None else elapsed_ms
                 return ColabExecutionResult(
                     status=status_val,
                     stdout=stdout,
                     stderr=stderr,
                     exit_code=exit_code,
-                    duration_ms=int(res.get("duration_ms", elapsed_ms)),
+                    duration_ms=duration_ms,
                     timed_out=timed_out,
                 )
+            except ValueError:
+                raise
             except Exception as exc:
+                reason = _classify_mcp_error_reason(exc)
+                if reason in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+                    raise ColabBridgeError(str(exc)) from exc
+                if not _allow_cli_fallback:
+                    raise ColabBridgeError(
+                        f"Colab MCP execution failed (CLI fallback disabled for secret payload): {exc}"
+                    ) from exc
                 mcp_error = exc
 
             try:
@@ -1156,7 +1251,9 @@ class ColabBridge:
             return ColabExecutionResult(
                 status="timeout",
                 stdout="",
-                stderr=f"Cell execution timed out after {timeout_seconds} seconds.",
+                stderr=f"Cell execution exceeded {timeout_seconds} seconds."
+                if timeout_seconds
+                else "Cell execution timed out.",
                 exit_code=-1,
                 duration_ms=elapsed,
                 timed_out=True,
@@ -1173,7 +1270,7 @@ class ColabBridge:
     ) -> ColabExecutionResult:
         wrapped = (
             "import subprocess, sys\n"
-            f"_proc = subprocess.run({command!r}, shell=True, capture_output=True, text=True)\n"
+            f"_proc = subprocess.run({command!r}, shell=True, capture_output=True, text=True, timeout={int(timeout_seconds)})\n"
             "if _proc.stdout: sys.stdout.write(_proc.stdout)\n"
             "if _proc.stderr: sys.stderr.write(_proc.stderr)\n"
             "if _proc.returncode != 0: raise SystemExit(_proc.returncode)\n"
@@ -1198,18 +1295,44 @@ class ColabBridge:
         runtime_endpoint: Optional[str] = None,
     ) -> ColabExecutionResult:
         """
-        Execute a Python runtime script on Colab passing secrets strictly via `env=...`
-        on subprocess.run (NEVER on CLI argv, avoiding `ps aux` exposure).
+        Execute a Python runtime script on Colab passing secrets strictly via a 0600
+        temp file decoded from base64 into subprocess `env=...` (never CLI argv or
+        persistent IPython globals), unlinked immediately after `subprocess.run`.
         """
+        env_b64 = base64.b64encode(json.dumps(env_vars).encode("utf-8")).decode("ascii")
         wrapped = (
-            "import os, subprocess, sys\n"
-            "_env = dict(os.environ)\n"
-            f"_env.update({env_vars!r})\n"
-            f"_cmd = [sys.executable, {script_path!r}, *{args!r}]\n"
-            f"_proc = subprocess.run(_cmd, env=_env, capture_output=True, text=True, timeout={int(timeout_seconds)})\n"
-            "if _proc.stdout: sys.stdout.write(_proc.stdout)\n"
-            "if _proc.stderr: sys.stderr.write(_proc.stderr)\n"
-            "if _proc.returncode != 0: raise SystemExit(_proc.returncode)\n"
+            "def _colab_run_script():\n"
+            "    import base64, json, os, subprocess, sys, tempfile\n"
+            f"    _env_b64 = {env_b64!r}\n"
+            "    _sec_path = None\n"
+            "    _env = dict(os.environ)\n"
+            "    _loaded_keys = []\n"
+            "    try:\n"
+            "        _fd, _sec_path = tempfile.mkstemp(prefix='.sb_env_')\n"
+            "        os.chmod(_sec_path, 0o600)\n"
+            "        with os.fdopen(_fd, 'wb') as _sf:\n"
+            "            _sf.write(base64.b64decode(_env_b64.encode('ascii')))\n"
+            "        with open(_sec_path, 'r', encoding='utf-8') as _rf:\n"
+            "            _secrets = json.loads(_rf.read())\n"
+            "        for _k, _v in _secrets.items():\n"
+            "            _env[str(_k)] = str(_v)\n"
+            "            _loaded_keys.append(str(_k))\n"
+            "        del _secrets\n"
+            f"        _cmd = [sys.executable, {script_path!r}, *{args!r}]\n"
+            f"        _proc = subprocess.run(_cmd, env=_env, capture_output=True, text=True, timeout={int(timeout_seconds)})\n"
+            "        if _proc.stdout: sys.stdout.write(_proc.stdout)\n"
+            "        if _proc.stderr: sys.stderr.write(_proc.stderr)\n"
+            "        if _proc.returncode != 0: raise SystemExit(_proc.returncode)\n"
+            "    finally:\n"
+            "        for _k in _loaded_keys:\n"
+            "            _env.pop(_k, None)\n"
+            "        del _env, _env_b64, _loaded_keys\n"
+            "        if _sec_path and os.path.exists(_sec_path):\n"
+            "            os.unlink(_sec_path)\n"
+            "try:\n"
+            "    _colab_run_script()\n"
+            "finally:\n"
+            "    del _colab_run_script\n"
         )
         return await self.execute_code(
             access_token=access_token,
@@ -1217,6 +1340,7 @@ class ColabBridge:
             code=wrapped,
             timeout_seconds=timeout_seconds,
             runtime_endpoint=runtime_endpoint,
+            _allow_cli_fallback=not bool(env_vars),
         )
 
     async def query_gpu_info(
@@ -1382,6 +1506,95 @@ class ColabBridge:
             return resp.status_code == 200
         except Exception:
             return False
+
+    async def check_remote_llama_health(
+        self,
+        *,
+        access_token: str,
+        runtime_session_id: str,
+        runtime_endpoint: Optional[str] = None,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+    ) -> bool:
+        """Verify remote Colab `127.0.0.1:8080/health` over Colab MCP when no local tunnel is present."""
+        health_url = f"http://{host}:{int(port)}/health"
+        code = (
+            "import json, urllib.request\n"
+            f"with urllib.request.urlopen({health_url!r}, timeout=5) as _r:\n"
+            "    _status = getattr(_r, 'status', 200)\n"
+            "    _body = _r.read().decode('utf-8', 'replace')\n"
+            "    print(json.dumps({'status': _status, 'body': _body}))\n"
+        )
+        try:
+            res = await self.execute_code(
+                access_token=access_token,
+                runtime_session_id=runtime_session_id,
+                code=code,
+                timeout_seconds=15,
+                runtime_endpoint=runtime_endpoint,
+            )
+            if res.status != "ok" or res.exit_code != 0:
+                return False
+            for line in reversed(res.stdout.splitlines()):
+                stripped = line.strip()
+                if stripped.startswith("{") and stripped.endswith("}"):
+                    obj = json.loads(stripped)
+                    return int(obj.get("status", 0)) == 200
+            return False
+        except Exception:
+            return False
+
+    async def relay_remote_llama_chat_completion(
+        self,
+        *,
+        access_token: str,
+        runtime_session_id: str,
+        payload: dict[str, Any],
+        runtime_endpoint: Optional[str] = None,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        timeout_seconds: int = 120,
+    ) -> dict[str, Any]:
+        """Relay a `/v1/chat/completions` request to remote Colab `127.0.0.1:8080` over Colab MCP."""
+        relay_payload = dict(payload)
+        relay_payload["stream"] = False
+        encoded_payload = base64.b64encode(json.dumps(relay_payload).encode("utf-8")).decode("ascii")
+        target_url = f"http://{host}:{int(port)}/v1/chat/completions"
+        code = (
+            "import base64, json, urllib.error, urllib.request\n"
+            f"_raw = base64.b64decode({encoded_payload!r}.encode('ascii'))\n"
+            f"_req = urllib.request.Request({target_url!r}, data=_raw, headers={{'Content-Type': 'application/json', 'Accept': 'application/json'}}, method='POST')\n"
+            "try:\n"
+            f"    with urllib.request.urlopen(_req, timeout={int(timeout_seconds)}) as _resp:\n"
+            "        print(json.dumps({'ok': True, 'data': json.loads(_resp.read().decode('utf-8'))}))\n"
+            "except urllib.error.HTTPError as _exc:\n"
+            "    _err_body = _exc.read().decode('utf-8', 'replace')[:400]\n"
+            "    print(json.dumps({'ok': False, 'status': _exc.code, 'error': _err_body}))\n"
+        )
+        res = await self.execute_code(
+            access_token=access_token,
+            runtime_session_id=runtime_session_id,
+            code=code,
+            timeout_seconds=timeout_seconds + 10,
+            runtime_endpoint=runtime_endpoint,
+        )
+        if res.status != "ok" or res.exit_code != 0:
+            raise ColabBridgeError(
+                f"Remote llama-server relay failed: {res.stderr or res.stdout or res.status}"
+            )
+        for line in reversed(res.stdout.splitlines()):
+            stripped = line.strip()
+            if stripped.startswith("{") and stripped.endswith("}"):
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    if not parsed.get("ok"):
+                        raise ColabBridgeError(
+                            f"Remote llama-server returned HTTP {parsed.get('status')}: {parsed.get('error')}"
+                        )
+                    data = parsed.get("data")
+                    if isinstance(data, dict):
+                        return data
+        raise ColabBridgeError("Remote llama-server relay returned no valid JSON response.")
 
 
 _default_colab_bridge: Optional[ColabBridge] = None

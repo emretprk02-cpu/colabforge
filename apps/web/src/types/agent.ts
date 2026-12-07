@@ -172,6 +172,8 @@ export interface IdleSignalRequest {
   saved_notebook_path?: string | null;
   saved_log_path?: string | null;
   reason?: string | null;
+  session_id?: string | null;
+  runtime_session_id?: string | null;
 }
 
 export interface IdleSignalAck {

@@ -29,6 +29,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -160,6 +161,9 @@ def read_last_activity_ts(
 
     if ts <= 0:
         raise ValueError(f"Timestamp in '{path}' must be positive, got {ts}.")
+    now = time.time()
+    if ts > now:
+        ts = now
     return ts
 
 
@@ -258,10 +262,34 @@ def read_pid_file(pid_file: str | Path) -> int | None:
         return None
 
 
-def _terminate_process_pid(pid: int, grace_seconds: float = 8.0) -> bool:
+def _pid_matches_cmdline(pid: int, expected_substr: str | None) -> bool:
+    if not expected_substr:
+        return True
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if not cmdline_path.exists():
+        return True
+    try:
+        raw = cmdline_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return expected_substr in raw
+
+
+def _terminate_process_pid(
+    pid: int,
+    grace_seconds: float = 8.0,
+    *,
+    expected_cmdline_substr: str | None = None,
+) -> bool:
     """Terminate an OS process (group on POSIX) with SIGTERM -> grace -> SIGKILL."""
     if not is_pid_alive(pid):
         return True
+
+    if os.name == "posix" and not _pid_matches_cmdline(pid, expected_cmdline_substr):
+        _log(
+            f"Refusing to kill PID {pid}: /proc/{pid}/cmdline does not match '{expected_cmdline_substr}'."
+        )
+        return False
 
     def _send(force: bool) -> None:
         if os.name == "posix":
@@ -303,7 +331,11 @@ def stop_managed_llama_server(llama_pid_file: str | Path = DEFAULT_LLAMA_PID_FIL
     if pid is None:
         return True
     _log(f"Stopping llama-server OS process (PID {pid}) before runtime shutdown...")
-    stopped = _terminate_process_pid(pid, grace_seconds=8.0)
+    stopped = _terminate_process_pid(
+        pid,
+        grace_seconds=8.0,
+        expected_cmdline_substr="llama-server",
+    )
     pid_path.unlink(missing_ok=True)
     _log(f"llama-server PID {pid} stop status: {stopped}")
     return stopped
@@ -323,32 +355,45 @@ def save_workspace_and_logs(
 
     saved_notebooks: list[Path] = []
 
-    # 1. Back up explicit notebook path if supplied and present
+    # 1. Back up explicit notebook path if supplied and present (never follow symlinks)
     if notebook_path:
         nb_src = Path(notebook_path).expanduser()
-        if nb_src.is_file():
+        if nb_src.is_file() and not nb_src.is_symlink():
             nb_dst = session_dir / nb_src.name
             shutil.copy2(nb_src, nb_dst)
             saved_notebooks.append(nb_dst)
 
-    # 2. Scan workspace directory for .ipynb notebooks
+    # 2. Scan workspace directory for .ipynb notebooks (skip symlinks and escapes)
     ws_path = Path(workspace_dir).expanduser()
-    if ws_path.is_dir():
+    if ws_path.is_dir() and not ws_path.is_symlink():
+        ws_resolved = ws_path.resolve()
         nb_backup_dir = session_dir / "workspace_notebooks"
         for src in sorted(ws_path.rglob("*.ipynb")):
-            if src.is_file():
-                rel = src.relative_to(ws_path)
-                dst = nb_backup_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                saved_notebooks.append(dst)
+            if src.is_symlink() or not src.is_file():
+                continue
+            try:
+                src_resolved = src.resolve()
+                src_resolved.relative_to(ws_resolved)
+            except (OSError, ValueError):
+                continue
+            rel = src.relative_to(ws_path)
+            dst = nb_backup_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            saved_notebooks.append(dst)
 
-        # Also archive modified workspace files into a compressed tarball if workspace is non-empty
-        ws_entries = list(ws_path.iterdir())
+        # Also archive modified workspace files into a compressed tarball excluding symlinks
+        ws_entries = [p for p in ws_path.iterdir() if not p.is_symlink()]
         if ws_entries:
             archive_path = session_dir / "workspace_snapshot.tar.gz"
+
+            def _skip_symlinks(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+                if tarinfo.issym() or tarinfo.islnk():
+                    return None
+                return tarinfo
+
             with tarfile.open(archive_path, "w:gz") as tar:
-                tar.add(ws_path, arcname=ws_path.name)
+                tar.add(ws_path, arcname=ws_path.name, filter=_skip_symlinks)
 
     saved_notebook_str: str | None = None
     if len(saved_notebooks) == 1:
@@ -358,7 +403,7 @@ def save_workspace_and_logs(
     elif (session_dir / "workspace_snapshot.tar.gz").exists():
         saved_notebook_str = str(session_dir / "workspace_snapshot.tar.gz")
 
-    # 3. Consolidate llama-server and watchdog logs
+    # 3. Consolidate llama-server and watchdog logs (never follow symlinks)
     consolidated_log = session_dir / "runtime_shutdown.log"
     with consolidated_log.open("w", encoding="utf-8") as out_fh:
         out_fh.write(f"Colab Agent IDE Watchdog Autosave Log ({_utc_now_iso()})\n")
@@ -370,7 +415,7 @@ def save_workspace_and_logs(
             ("watchdog daemon log", Path(watchdog_log_file)),
         ):
             out_fh.write(f"===== {label}: {src_log} =====\n")
-            if src_log.is_file():
+            if src_log.is_file() and not src_log.is_symlink():
                 try:
                     content = src_log.read_text(encoding="utf-8", errors="replace")
                     out_fh.write(content)
@@ -390,6 +435,20 @@ def save_workspace_and_logs(
     )
 
 
+def _is_loopback_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url.strip())
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def _is_running_on_colab() -> bool:
+    return bool(
+        os.environ.get("COLAB_RELEASE_TAG")
+        or os.environ.get("COLAB_GPU")
+        or os.path.isdir("/content/sample_data")
+    )
+
+
 def send_idle_signal(
     backend_url: str | None,
     watchdog_secret: str | None,
@@ -399,6 +458,13 @@ def send_idle_signal(
     """Send structured IdleSignalRequest JSON to backend ``POST {backend_url}/runtime/idle-signal``."""
     if not backend_url or not backend_url.strip():
         _log(f"Backend URL not configured; skipping remote idle-signal delivery for {payload.get('event')}.")
+        return False
+
+    if _is_loopback_url(backend_url) and _is_running_on_colab():
+        _log(
+            f"Skipping unreachable loopback backend URL '{backend_url}' from inside Colab VM "
+            f"for {payload.get('event')}."
+        )
         return False
 
     endpoint = f"{backend_url.rstrip('/')}/runtime/idle-signal"
@@ -448,8 +514,12 @@ def unassign_colab_runtime() -> bool:
         _log("google.colab.runtime module unavailable (not running inside a Colab VM).")
         return False
 
-    runtime.unassign()
-    return True
+    try:
+        runtime.unassign()
+        return True
+    except Exception as exc:
+        _log(f"google.colab.runtime.unassign() failed: {exc}")
+        return False
 
 
 def run_daemon_loop(
@@ -477,10 +547,11 @@ def run_daemon_loop(
         secret_env_var=watchdog_secret_env,
     )
     stop_requested = False
+    received_signum: int | None = None
 
     def _handle_stop_signal(signum: int, _frame: object) -> None:
-        nonlocal stop_requested
-        _log(f"Received signal {signum}; shutting down watchdog daemon cleanly.")
+        nonlocal stop_requested, received_signum
+        received_signum = signum
         stop_requested = True
 
     signal.signal(signal.SIGTERM, _handle_stop_signal)
@@ -529,9 +600,8 @@ def run_daemon_loop(
                     "idle_seconds": decision.idle_seconds,
                     "remaining_seconds": decision.remaining_seconds,
                 }
-                delivered = send_idle_signal(effective_backend_url, effective_secret, warn_payload)
-                if delivered or not effective_backend_url:
-                    warning_sent = True
+                send_idle_signal(effective_backend_url, effective_secret, warn_payload)
+                warning_sent = True
 
             elif decision.action == "shutdown_30m":
                 _log(
@@ -565,6 +635,8 @@ def run_daemon_loop(
                 time.sleep(step)
                 slept += step
     finally:
+        if received_signum is not None:
+            _log(f"Received signal {received_signum}; shutting down watchdog daemon cleanly.")
         current_recorded = read_pid_file(pid_path)
         if current_recorded == os.getpid():
             pid_path.unlink(missing_ok=True)
@@ -606,7 +678,11 @@ def spawn_watchdog_daemon(
                 "activity_file": str(activity_file),
                 "log_file": str(log_path),
             }
-        _terminate_process_pid(existing_pid, grace_seconds=5.0)
+        _terminate_process_pid(
+            existing_pid,
+            grace_seconds=5.0,
+            expected_cmdline_substr="watchdog_daemon",
+        )
         pid_path.unlink(missing_ok=True)
 
     # Touch activity timestamp before launching daemon so countdown starts fresh at 30:00
@@ -699,7 +775,11 @@ def stop_watchdog_daemon(pid_file: str | Path = DEFAULT_PID_FILE) -> dict[str, o
         pid_path.unlink(missing_ok=True)
         return {"ok": True, "stopped": False, "pid": None, "message": "Watchdog daemon is not running."}
 
-    stopped = _terminate_process_pid(pid, grace_seconds=5.0)
+    stopped = _terminate_process_pid(
+        pid,
+        grace_seconds=5.0,
+        expected_cmdline_substr="watchdog_daemon",
+    )
     pid_path.unlink(missing_ok=True)
     return {
         "ok": stopped,

@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import posixpath
 import shutil
+import socket
 import sys
 import time
 import urllib.error
@@ -193,10 +195,77 @@ def _build_auth_headers(
     return headers
 
 
+def _validate_safe_https_url(url: str) -> None:
+    """Block HTTP downgrades, userinfo, and private/loopback/link-local redirect targets."""
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme.lower() != "https":
+        raise urllib.error.URLError(
+            f"Refusing non-HTTPS URL or downgrade redirect: {url!r}"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise urllib.error.URLError("Refusing URL containing userinfo credentials.")
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if (
+        not hostname
+        or hostname == "localhost"
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+    ):
+        raise urllib.error.URLError(f"Refusing local/internal redirect target: {hostname!r}")
+
+    try:
+        addr = ipaddress.ip_address(hostname.strip("[]"))
+    except ValueError:
+        addr = None
+
+    if addr is not None:
+        if (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_reserved
+            or addr.is_multicast
+            or addr.is_unspecified
+        ):
+            raise urllib.error.URLError(f"Refusing private/loopback/link-local IP: {hostname}")
+        return
+
+    try:
+        infos = socket.getaddrinfo(hostname, parsed.port or 443, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        ip_str = sockaddr[0].split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (
+            resolved_ip.is_private
+            or resolved_ip.is_loopback
+            or resolved_ip.is_link_local
+            or resolved_ip.is_reserved
+            or resolved_ip.is_multicast
+            or resolved_ip.is_unspecified
+        ):
+            raise urllib.error.URLError(
+                f"Refusing redirect target '{hostname}' resolving to private/loopback IP {ip_str}"
+            )
+
+
 class _AuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Strip Authorization headers whenever HTTP redirects leave trusted Hugging Face hosts."""
+    """
+    Strip Authorization headers whenever HTTP redirects leave trusted Hugging Face hosts,
+    block HTTP downgrades / private IP redirects, and capture X-Linked-Etag / X-Linked-Size
+    from 30x redirect responses.
+    """
 
     http_error_308 = urllib.request.HTTPRedirectHandler.http_error_307
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.linked_etag: str | None = None
+        self.linked_size: int | None = None
 
     def redirect_request(
         self,
@@ -207,6 +276,15 @@ class _AuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: object,
         newurl: str,
     ) -> urllib.request.Request | None:
+        if headers is not None and hasattr(headers, "get"):
+            raw_etag = headers.get("X-Linked-Etag")  # type: ignore[union-attr]
+            if isinstance(raw_etag, str) and raw_etag.strip() and not self.linked_etag:
+                self.linked_etag = raw_etag.strip()
+            raw_size = headers.get("X-Linked-Size")  # type: ignore[union-attr]
+            if isinstance(raw_size, str) and raw_size.isdigit() and self.linked_size is None:
+                self.linked_size = int(raw_size)
+
+        _validate_safe_https_url(newurl)
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected is None:
             return None
@@ -220,9 +298,10 @@ class _AuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
-def _build_http_opener() -> urllib.request.OpenerDirector:
-    """Create a urllib opener that strips Authorization headers on untrusted redirects."""
-    return urllib.request.build_opener(_AuthStrippingRedirectHandler())
+def _build_http_opener() -> tuple[urllib.request.OpenerDirector, _AuthStrippingRedirectHandler]:
+    """Create a urllib opener that validates HTTPS redirects and strips Authorization off-domain."""
+    handler = _AuthStrippingRedirectHandler()
+    return urllib.request.build_opener(handler), handler
 
 
 def probe_remote_metadata(
@@ -231,7 +310,7 @@ def probe_remote_metadata(
     timeout: int = HTTP_TIMEOUT_SECONDS,
 ) -> RemoteFileMetadata:
     """Fetch remote Content-Length and LFS SHA-256 ETag from Hugging Face Hub."""
-    opener = _build_http_opener()
+    opener, redirect_handler = _build_http_opener()
     headers = _build_auth_headers(url, hf_token)
     req = urllib.request.Request(url, headers=headers, method="HEAD")
     content_length: int | None = None
@@ -239,11 +318,17 @@ def probe_remote_metadata(
 
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw_len = resp.headers.get("Content-Length") or resp.headers.get("X-Linked-Size")
+            raw_len = (
+                resp.headers.get("Content-Length")
+                or resp.headers.get("X-Linked-Size")
+                or (str(redirect_handler.linked_size) if redirect_handler.linked_size is not None else None)
+            )
             if raw_len and raw_len.isdigit():
                 content_length = int(raw_len)
             etag_sha256 = _extract_sha256_from_etag(
-                resp.headers.get("X-Linked-Etag") or resp.headers.get("ETag")
+                resp.headers.get("X-Linked-Etag")
+                or redirect_handler.linked_etag
+                or resp.headers.get("ETag")
             )
             return RemoteFileMetadata(
                 url=resp.geturl() or url,
@@ -260,24 +345,35 @@ def probe_remote_metadata(
         raise RuntimeError(f"Network error probing '{url}': {exc.reason}") from exc
 
     # Fallback: Range: bytes=0-0 GET probe
+    opener_r, redirect_handler_r = _build_http_opener()
     range_req = urllib.request.Request(
         url,
         headers=_build_auth_headers(url, hf_token, {"Range": "bytes=0-0"}),
         method="GET",
     )
     try:
-        with opener.open(range_req, timeout=timeout) as resp:
+        with opener_r.open(range_req, timeout=timeout) as resp:
             content_range = resp.headers.get("Content-Range", "")
             if "/" in content_range:
                 total_str = content_range.rsplit("/", 1)[-1].strip()
                 if total_str.isdigit():
                     content_length = int(total_str)
             if content_length is None:
-                raw_len = resp.headers.get("Content-Length")
+                raw_len = (
+                    resp.headers.get("Content-Length")
+                    or resp.headers.get("X-Linked-Size")
+                    or (
+                        str(redirect_handler_r.linked_size)
+                        if redirect_handler_r.linked_size is not None
+                        else None
+                    )
+                )
                 if raw_len and raw_len.isdigit():
                     content_length = int(raw_len)
             etag_sha256 = _extract_sha256_from_etag(
-                resp.headers.get("X-Linked-Etag") or resp.headers.get("ETag")
+                resp.headers.get("X-Linked-Etag")
+                or redirect_handler_r.linked_etag
+                or resp.headers.get("ETag")
             )
             return RemoteFileMetadata(
                 url=resp.geturl() or url,
@@ -381,10 +477,19 @@ def _download_via_hf_hub(
     )
     downloaded_path = Path(downloaded_str)
 
-    # Ensure final_path exists as a direct local NVMe file at dest_dir / local_basename
-    if downloaded_path.resolve() != final_path.resolve() or downloaded_path.is_symlink():
+    # Ensure final_path exists as a direct local NVMe file at dest_dir / local_basename without duplicating GBs
+    source_real = downloaded_path.resolve()
+    if source_real != final_path.resolve():
+        try:
+            os.replace(source_real, final_path)
+        except OSError:
+            part_path = final_path.with_name(f"{final_path.name}.part")
+            shutil.copyfile(source_real, part_path)
+            os.replace(part_path, final_path)
+            if source_real.is_file() and final_path.parent in source_real.parents:
+                source_real.unlink(missing_ok=True)
+    elif downloaded_path.is_symlink():
         part_path = final_path.with_name(f"{final_path.name}.part")
-        source_real = downloaded_path.resolve()
         shutil.copyfile(source_real, part_path)
         os.replace(part_path, final_path)
 
@@ -398,17 +503,21 @@ def _download_via_http_stream(
     hf_token: str | None,
     force: bool,
     timeout: int = HTTP_TIMEOUT_SECONDS,
+    resolve_url: str | None = None,
 ) -> Path:
     """Download file via streaming HTTPS with HTTP Range resume and atomic .part -> final move."""
     part_path = final_path.with_name(f"{final_path.name}.part")
     if force and part_path.exists():
         part_path.unlink()
 
-    opener = _build_http_opener()
-    scoped_token = hf_token if is_trusted_hf_host(url) else None
+    opener, _ = _build_http_opener()
+    canonical_resolve_url = resolve_url or url
     last_error: Exception | None = None
 
     for attempt in range(1, MAX_HTTP_RETRIES + 1):
+        # Always re-resolve via HF Hub on retries so expired signed CDN URLs are refreshed
+        attempt_url = url if attempt == 1 else canonical_resolve_url
+        scoped_token = hf_token if is_trusted_hf_host(attempt_url) else None
         resume_offset = part_path.stat().st_size if part_path.exists() else 0
 
         if expected_size is not None:
@@ -429,11 +538,11 @@ def _download_via_http_stream(
                 f"(attempt {attempt}/{MAX_HTTP_RETRIES})"
             )
         else:
-            _log(f"Starting streaming HTTPS download (attempt {attempt}/{MAX_HTTP_RETRIES}): {url}")
+            _log(f"Starting streaming HTTPS download (attempt {attempt}/{MAX_HTTP_RETRIES}): {attempt_url}")
 
         req = urllib.request.Request(
-            url,
-            headers=_build_auth_headers(url, scoped_token, extra_headers),
+            attempt_url,
+            headers=_build_auth_headers(attempt_url, scoped_token, extra_headers),
             method="GET",
         )
 
@@ -502,9 +611,12 @@ def _download_via_http_stream(
                 _log("HTTP 416 Range Not Satisfiable; resetting .part file and retrying.")
                 part_path.unlink()
                 last_error = exc
+            elif exc.code == 403 and not is_trusted_hf_host(attempt_url) and attempt < MAX_HTTP_RETRIES:
+                _log("CDN signed URL returned HTTP 403; re-resolving via Hugging Face Hub.")
+                last_error = exc
             elif exc.code in {401, 403, 404}:
                 raise RuntimeError(
-                    f"Download failed with HTTP {exc.code} ({exc.reason}) for '{url}'."
+                    f"Download failed with HTTP {exc.code} ({exc.reason}) for '{attempt_url}'."
                 ) from exc
             else:
                 last_error = exc
@@ -517,7 +629,7 @@ def _download_via_http_stream(
             time.sleep(backoff)
 
     raise RuntimeError(
-        f"Failed to download '{url}' after {MAX_HTTP_RETRIES} attempts: {last_error}"
+        f"Failed to download '{canonical_resolve_url}' after {MAX_HTTP_RETRIES} attempts: {last_error}"
     )
 
 
@@ -582,26 +694,30 @@ def download_model(
     method = "http_stream"
     downloaded_path: Path | None = None
     if prefer_hf_hub:
-        downloaded_path = _download_via_hf_hub(
-            repo_id=clean_repo,
-            repo_filename=repo_filename,
-            dest_dir=resolved_dest,
-            final_path=final_path,
-            revision=revision,
-            hf_token=token,
-            force=force,
-        )
-        if downloaded_path is not None:
-            method = "hf_hub_download"
+        try:
+            downloaded_path = _download_via_hf_hub(
+                repo_id=clean_repo,
+                repo_filename=repo_filename,
+                dest_dir=resolved_dest,
+                final_path=final_path,
+                revision=revision,
+                hf_token=token,
+                force=force,
+            )
+            if downloaded_path is not None:
+                method = "hf_hub_download"
+        except Exception as exc:
+            _log(f"huggingface_hub download failed ({exc}); falling back to direct HTTPS stream.")
+            downloaded_path = None
 
     if downloaded_path is None:
-        stream_token = token if is_trusted_hf_host(metadata.url) else None
         downloaded_path = _download_via_http_stream(
             url=metadata.url,
             final_path=final_path,
             expected_size=metadata.content_length,
-            hf_token=stream_token,
+            hf_token=token,
             force=force,
+            resolve_url=resolve_url,
         )
         method = "http_stream"
 

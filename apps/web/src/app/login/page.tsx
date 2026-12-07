@@ -39,6 +39,29 @@ function GoogleIcon() {
   );
 }
 
+const OAUTH_ERROR_MESSAGES: Record<string, string> = {
+  access_denied: "Google giriş izni reddedildi veya iptal edildi.",
+  invalid_state:
+    "OAuth güvenlik doğrulaması (state) başarısız oldu. Lütfen tekrar deneyin.",
+  missing_state:
+    "OAuth oturum durumu eksik veya süresi dolmuş. Lütfen tekrar deneyin.",
+  missing_code: "Google yetkilendirme kodu alınamadı. Lütfen tekrar deneyin.",
+  token_exchange_failed:
+    "Google oturum belirteci alınırken hata oluştu. Lütfen tekrar deneyin.",
+  auth_proxy_error: "Merkezi Auth Proxy doğrulama hatası oluştu.",
+  invalid_request: "Geçersiz OAuth giriş isteği.",
+  server_error: "Kimlik doğrulama sunucusunda geçici bir hata oluştu.",
+};
+
+function mapOAuthErrorCode(rawError: string | null): string | null {
+  if (!rawError) return null;
+  const normalized = rawError.trim().toLowerCase();
+  return (
+    OAUTH_ERROR_MESSAGES[normalized] ??
+    "OAuth yetkilendirmesi tamamlanamadı. Lütfen tekrar deneyin."
+  );
+}
+
 function LoginContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -46,9 +69,23 @@ function LoginContent() {
 
   const [checkingSession, setCheckingSession] = useState(true);
   const [submitting, setSubmitting] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(
-    oauthError ? `OAuth yetkilendirme hatası: ${oauthError}` : null
+  const [errorMsg, setErrorMsg] = useState<string | null>(() =>
+    mapOAuthErrorCode(oauthError)
   );
+
+  useEffect(() => {
+    setErrorMsg(mapOAuthErrorCode(oauthError));
+  }, [oauthError]);
+
+  useEffect(() => {
+    const handlePageShow = () => {
+      setSubmitting(false);
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;

@@ -108,9 +108,17 @@ function NotebookCellCard({
 
   return (
       <div
+        role="button"
+        tabIndex={0}
         onClick={onSelect}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onSelect();
+          }
+        }}
         className={cn(
-          "cursor-pointer rounded-lg border transition",
+          "cursor-pointer rounded-lg border transition focus:outline-none focus:ring-2 focus:ring-sky-500/50",
           selected
             ? "border-white/25 bg-[#11151c]"
             : "border-white/[0.07] bg-[#11151c]/60 hover:border-white/15"
@@ -182,9 +190,13 @@ function TerminalPane() {
     [onlyErrors, terminalEntries]
   );
 
+  const latestEntryId = visibleEntries[visibleEntries.length - 1]?.id ?? null;
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [visibleEntries.length]);
+    if (latestEntryId) {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [latestEntryId]);
 
   return (
     <div className="flex h-full flex-col bg-[#0b0d10]">
@@ -449,15 +461,18 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
                   Bu defterde henüz hücre bulunmuyor.
                 </div>
               ) : (
-                activeNotebook.cells.map((cell, index) => (
-                  <NotebookCellCard
-                    key={cell.id || String(index)}
-                    cell={cell}
-                    index={index}
-                    selected={activeCellId === cell.id}
-                    onSelect={() => setActiveCellId(cell.id)}
-                  />
-                ))
+                activeNotebook.cells.map((cell, index) => {
+                  const resolvedId = cell.id || String(index);
+                  return (
+                    <NotebookCellCard
+                      key={resolvedId}
+                      cell={cell}
+                      index={index}
+                      selected={activeCellId === resolvedId}
+                      onSelect={() => setActiveCellId(resolvedId)}
+                    />
+                  );
+                })
               )}
             </div>
           ) : liveExecutions.length === 0 ? (
@@ -487,6 +502,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#27272a] bg-[#11151c] px-3 py-2">
                 <div className="flex min-w-0 items-center gap-2">
                   <select
+                    aria-label="İncelenecek dosya farkını seç"
                     value={selectedDiff.id}
                     onChange={(e) => setActiveDiffId(e.target.value)}
                     className="max-w-[260px] truncate rounded border border-[#27272a] bg-[#0b0d10] px-2 py-1 font-mono text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
@@ -670,19 +686,19 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
 
       {/* Main Content + Optional Docked Live Terminal */}
       <div className="min-h-0 flex-1">
-        {activeCenterTab !== "terminal" && splitTerminalOpen ? (
-          <PanelGroup direction="vertical" autoSaveId="colab-ide-center-split">
-            <Panel defaultSize={70} minSize={30}>
-              {primaryView}
-            </Panel>
-            <PanelResizeHandle className="h-px bg-[#27272a]/80" />
-            <Panel defaultSize={30} minSize={15}>
-              <TerminalPane />
-            </Panel>
-          </PanelGroup>
-        ) : (
-          primaryView
-        )}
+        <PanelGroup direction="vertical" autoSaveId="colab-ide-center-split">
+          <Panel id="center-primary" order={1} defaultSize={70} minSize={30}>
+            {primaryView}
+          </Panel>
+          {activeCenterTab !== "terminal" && splitTerminalOpen && (
+            <>
+              <PanelResizeHandle className="h-px bg-[#27272a]/80" />
+              <Panel id="center-terminal" order={2} defaultSize={30} minSize={15}>
+                <TerminalPane />
+              </Panel>
+            </>
+          )}
+        </PanelGroup>
       </div>
     </main>
   );

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import httpx
 from fastapi import HTTPException, status
@@ -25,6 +26,35 @@ NOTEBOOK_LIST_QUERY = (
 )
 NOTEBOOK_LIST_FIELDS = "files(id, name, modifiedTime, mimeType)"
 _DRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+MAX_NOTEBOOK_BYTES = 25 * 1024 * 1024  # 25 MiB
+MAX_DRIVE_LIST_PAGES = 25
+
+_FALLBACK_REFRESH_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_session_refresh_lock(store: SessionStore, session_id: str) -> asyncio.Lock:
+    getter = getattr(store, "get_refresh_lock", None)
+    if callable(getter):
+        lock = getter(session_id)
+        if isinstance(lock, asyncio.Lock):
+            return lock
+    return _FALLBACK_REFRESH_LOCKS.setdefault(session_id, asyncio.Lock())
+
+
+def _parse_json_dict(resp: httpx.Response, *, context: str) -> dict[str, Any]:
+    try:
+        data = resp.json()
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Invalid JSON from {context}: {exc}",
+        ) from exc
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Unexpected non-object JSON payload from {context}.",
+        )
+    return data
 
 
 async def _refresh_access_token(
@@ -42,31 +72,39 @@ async def _refresh_access_token(
         )
 
     refresh_url = f"{settings.auth_proxy_url.rstrip('/')}/auth/refresh"
-    async with managed_http_client(http_client, timeout=20.0) as client:
-        resp = await client.post(
-            refresh_url,
-            json={"refresh_token": refresh_token},
-        )
+    try:
+        async with managed_http_client(http_client, timeout=20.0) as client:
+            resp = await client.post(
+                refresh_url,
+                json={"refresh_token": refresh_token},
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to contact Central Auth Proxy for token refresh: {exc}",
+        ) from exc
+
     if resp.status_code != 200:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Google OAuth token expired and Central Auth Proxy refresh failed. Please sign in again.",
         )
 
-    payload = resp.json()
+    payload = _parse_json_dict(resp, context="Central Auth Proxy refresh")
     new_access_token = payload.get("access_token")
-    if not new_access_token:
+    if not isinstance(new_access_token, str) or not new_access_token:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Central Auth Proxy refresh response did not contain an access_token.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Central Auth Proxy refresh response did not contain a valid access_token.",
         )
 
     raw_expires = payload.get("expires_in")
     expires_in = int(raw_expires) if isinstance(raw_expires, (int, float)) else None
+    new_refresh = payload.get("refresh_token")
     store.update_tokens(
         session.session_id,
         access_token=new_access_token,
-        refresh_token=payload.get("refresh_token"),
+        refresh_token=new_refresh if isinstance(new_refresh, str) and new_refresh else None,
         expires_in=expires_in,
     )
     return new_access_token
@@ -77,22 +115,40 @@ async def ensure_valid_access_token(
     settings: Settings,
     store: SessionStore,
     http_client: Optional[httpx.AsyncClient] = None,
+    *,
+    force_refresh: bool = False,
 ) -> str:
     """Return decrypted access token, transparently refreshing via Central Auth Proxy if expired."""
     now = time.time()
     if (
-        session.token_expires_at is None
-        or session.token_expires_at > (now + 60)
-        or not session.get_refresh_token()
+        not force_refresh
+        and (
+            session.token_expires_at is None
+            or session.token_expires_at > (now + 60)
+            or not session.get_refresh_token()
+        )
     ):
         return session.get_access_token()
 
-    return await _refresh_access_token(
-        session=session,
-        settings=settings,
-        store=store,
-        http_client=http_client,
-    )
+    lock = _get_session_refresh_lock(store, session.session_id)
+    async with lock:
+        now = time.time()
+        if (
+            not force_refresh
+            and (
+                session.token_expires_at is None
+                or session.token_expires_at > (now + 60)
+                or not session.get_refresh_token()
+            )
+        ):
+            return session.get_access_token()
+
+        return await _refresh_access_token(
+            session=session,
+            settings=settings,
+            store=store,
+            http_client=http_client,
+        )
 
 
 def _validate_file_id(file_id: str) -> str:
@@ -124,7 +180,9 @@ def _parse_ipynb_cells(raw_notebook: dict[str, Any]) -> list[NotebookCell]:
         else:
             source_text = str(raw_source)
 
-        cell_id = str(cell.get("id") or cell.get("metadata", {}).get("id") or f"cell-{idx}")
+        cell_meta = cell.get("metadata")
+        meta_id = cell_meta.get("id") if isinstance(cell_meta, dict) else None
+        cell_id = str(cell.get("id") or meta_id or f"cell-{idx}")
         exec_count = cell.get("execution_count")
         if not isinstance(exec_count, int):
             exec_count = None
@@ -154,98 +212,181 @@ class DriveService:
     def __init__(self, http_client: Optional[httpx.AsyncClient] = None) -> None:
         self._http_client = http_client
 
-    async def list_notebooks(self, access_token: str) -> NotebookListResponse:
-        headers = {"Authorization": f"Bearer {access_token}"}
-        params = {
-            "q": NOTEBOOK_LIST_QUERY,
-            "fields": NOTEBOOK_LIST_FIELDS,
-            "orderBy": "modifiedTime desc",
-            "pageSize": 100,
-        }
+    async def list_notebooks(
+        self,
+        access_token: str,
+        *,
+        on_unauthorized: Optional[Callable[[], Awaitable[str]]] = None,
+    ) -> NotebookListResponse:
+        current_token = access_token
+        notebooks: list[NotebookSummary] = []
+        page_token: Optional[str] = None
+        refreshed = False
+
         async with managed_http_client(self._http_client, timeout=25.0) as client:
-            resp = await client.get(DRIVE_FILES_URL, headers=headers, params=params)
+            for _ in range(MAX_DRIVE_LIST_PAGES):
+                params: dict[str, Any] = {
+                    "q": NOTEBOOK_LIST_QUERY,
+                    "fields": NOTEBOOK_LIST_FIELDS,
+                    "orderBy": "modifiedTime desc",
+                    "pageSize": 100,
+                }
+                if page_token:
+                    params["pageToken"] = page_token
 
-        if resp.status_code == 401:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Google Drive API rejected the access token. Please sign in again.",
-            )
-        if resp.status_code >= 400:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Google Drive API error ({resp.status_code}): {resp.text[:300]}",
-            )
+                try:
+                    resp = await client.get(
+                        DRIVE_FILES_URL,
+                        headers={"Authorization": f"Bearer {current_token}"},
+                        params=params,
+                    )
+                except httpx.HTTPError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Failed to contact Google Drive API: {exc}",
+                    ) from exc
 
-        data = resp.json()
-        raw_files = data.get("files", [])
-        notebooks = [
-            NotebookSummary(
-                id=str(item["id"]),
-                name=str(item.get("name", "Untitled.ipynb")),
-                modified_time=str(item.get("modifiedTime", "")),
-                mime_type=str(item.get("mimeType", "application/vnd.google.colaboratory")),
-            )
-            for item in raw_files
-            if isinstance(item, dict) and item.get("id")
-        ]
+                if resp.status_code == 401 and on_unauthorized is not None and not refreshed:
+                    refreshed = True
+                    current_token = await on_unauthorized()
+                    continue
+
+                if resp.status_code == 401:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Google Drive API rejected the access token. Please sign in again.",
+                    )
+                if resp.status_code >= 400:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Google Drive API error ({resp.status_code}): {resp.text[:300]}",
+                    )
+
+                data = _parse_json_dict(resp, context="Google Drive API list")
+                raw_files = data.get("files", [])
+                if isinstance(raw_files, list):
+                    for item in raw_files:
+                        if isinstance(item, dict) and item.get("id"):
+                            notebooks.append(
+                                NotebookSummary(
+                                    id=str(item["id"]),
+                                    name=str(item.get("name", "Untitled.ipynb")),
+                                    modified_time=str(item.get("modifiedTime", "")),
+                                    mime_type=str(
+                                        item.get("mimeType", "application/vnd.google.colaboratory")
+                                    ),
+                                )
+                            )
+
+                next_token = data.get("nextPageToken")
+                if isinstance(next_token, str) and next_token.strip():
+                    page_token = next_token.strip()
+                else:
+                    break
+
         return NotebookListResponse(notebooks=notebooks, total=len(notebooks))
 
     async def get_notebook_content(
         self,
         access_token: str,
         file_id: str,
+        *,
+        on_unauthorized: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> NotebookContentResponse:
         safe_id = _validate_file_id(file_id)
-        headers = {"Authorization": f"Bearer {access_token}"}
+        current_token = access_token
         meta_url = f"{DRIVE_FILES_URL}/{safe_id}"
+        refreshed = False
 
         async with managed_http_client(self._http_client, timeout=30.0) as client:
-            meta_resp = await client.get(
-                meta_url,
-                headers=headers,
-                params={"fields": "id,name,modifiedTime,mimeType"},
-            )
-            if meta_resp.status_code == 401:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Google Drive API rejected the access token.",
-                )
-            if meta_resp.status_code == 404:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Notebook '{safe_id}' was not found in Google Drive.",
-                )
-            if meta_resp.status_code >= 400:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"Google Drive metadata error ({meta_resp.status_code}): {meta_resp.text[:300]}",
-                )
-            metadata_payload = meta_resp.json()
+            while True:
+                headers = {"Authorization": f"Bearer {current_token}"}
+                try:
+                    meta_resp = await client.get(
+                        meta_url,
+                        headers=headers,
+                        params={"fields": "id,name,modifiedTime,mimeType,size"},
+                    )
+                except httpx.HTTPError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Failed to contact Google Drive metadata API: {exc}",
+                    ) from exc
 
-            media_resp = await client.get(
-                meta_url,
-                headers=headers,
-                params={"alt": "media"},
-            )
-            if media_resp.status_code == 401:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Google Drive API rejected the access token while downloading notebook.",
-                )
-            if media_resp.status_code == 404:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Notebook content for '{safe_id}' was not found.",
-                )
-            if media_resp.status_code >= 400:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"Google Drive download error ({media_resp.status_code}): {media_resp.text[:300]}",
-                )
+                if meta_resp.status_code == 401 and on_unauthorized is not None and not refreshed:
+                    refreshed = True
+                    current_token = await on_unauthorized()
+                    continue
+
+                if meta_resp.status_code == 401:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Google Drive API rejected the access token.",
+                    )
+                if meta_resp.status_code == 404:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Notebook '{safe_id}' was not found in Google Drive.",
+                    )
+                if meta_resp.status_code >= 400:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Google Drive metadata error ({meta_resp.status_code}): {meta_resp.text[:300]}",
+                    )
+
+                metadata_payload = _parse_json_dict(meta_resp, context="Google Drive metadata")
+                raw_size = metadata_payload.get("size")
+                if raw_size is not None:
+                    try:
+                        file_size = int(raw_size)
+                    except (ValueError, TypeError):
+                        file_size = 0
+                    if file_size > MAX_NOTEBOOK_BYTES:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            detail=(
+                                f"Notebook '{safe_id}' exceeds the 25 MB limit "
+                                f"({file_size / (1024 * 1024):.1f} MB)."
+                            ),
+                        )
+
+                try:
+                    media_resp = await client.get(
+                        meta_url,
+                        headers=headers,
+                        params={"alt": "media"},
+                    )
+                except httpx.HTTPError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Failed to download notebook from Google Drive: {exc}",
+                    ) from exc
+
+                if media_resp.status_code == 401 and on_unauthorized is not None and not refreshed:
+                    refreshed = True
+                    current_token = await on_unauthorized()
+                    continue
+
+                if media_resp.status_code == 401:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Google Drive API rejected the access token while downloading notebook.",
+                    )
+                if media_resp.status_code == 404:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Notebook content for '{safe_id}' was not found.",
+                    )
+                if media_resp.status_code >= 400:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Google Drive download error ({media_resp.status_code}): {media_resp.text[:300]}",
+                    )
+                break
 
         try:
             raw_notebook = media_resp.json()
-        except json.JSONDecodeError as exc:
+        except (ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"File '{safe_id}' is not valid .ipynb JSON: {exc}",

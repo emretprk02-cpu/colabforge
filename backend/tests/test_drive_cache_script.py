@@ -130,6 +130,7 @@ def test_drive_cache_restore_resume_store_quota_and_cli_security(tmp_path: Path,
     server = ThreadingHTTPServer(("127.0.0.1", 0), DriveTestHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    monkeypatch.setattr(drive_cache, "TRUSTED_DRIVE_ORIGINS", (("http", "127.0.0.1"),))
     try:
         base_api = f"http://127.0.0.1:{server.server_port}/drive/v3"
         base_upload = f"http://127.0.0.1:{server.server_port}/upload/drive/v3"
@@ -202,3 +203,72 @@ def test_drive_cache_restore_resume_store_quota_and_cli_security(tmp_path: Path,
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_drive_cache_strict_allowlist_and_runtime_script_hardening(tmp_path: Path) -> None:
+    from runtime_scripts import download_model, start_llama_server, watchdog_daemon
+
+    # 1) drive_cache strict https://www.googleapis.com allowlist rejects untrusted URLs
+    for bad_url in (
+        "http://www.googleapis.com/drive/v3",
+        "https://evil.example.com/drive/v3",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@www.googleapis.com/drive/v3",
+    ):
+        with pytest.raises(drive_cache.DriveCacheError):
+            drive_cache.validate_drive_url(bad_url)
+    assert drive_cache.validate_drive_url("https://www.googleapis.com/drive/v3").startswith("https://")
+
+    # 2) download_model blocks http:// downgrade and loopback/private IP redirects
+    handler = download_model._AuthStrippingRedirectHandler()
+    for bad_redirect in (
+        "http://huggingface.co/model.gguf",
+        "https://127.0.0.1/secret",
+        "https://169.254.169.254/latest",
+        "https://localhost/admin",
+    ):
+        with pytest.raises(Exception):
+            handler.redirect_request(
+                download_model.urllib.request.Request("https://huggingface.co/a"),
+                None,
+                302,
+                "Found",
+                {},
+                bad_redirect,
+            )
+
+    # 3) start_llama_server --jinja flag when requested
+    cmd = start_llama_server.build_llama_server_command(
+        llama_bin="llama-server",
+        model_path="/content/models/m.gguf",
+        dynamic_ctx=8192,
+        flash_attn_args=["--flash-attn", "on"],
+        use_jinja=True,
+    )
+    assert "--jinja" in cmd
+    assert "--flash-attn" in cmd and "on" in cmd
+
+    # 4) watchdog_daemon clamps future timestamps and skips symlinks in save_workspace_and_logs
+    ts_file = tmp_path / "agent_last_activity.ts"
+    ts_file.write_text("9999999999.0\n", encoding="utf-8")
+    clamped = watchdog_daemon.read_last_activity_ts(ts_file, initialize_if_missing=False)
+    assert clamped < 9999999999.0
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    (ws_dir / "real.ipynb").write_text('{"cells": []}', encoding="utf-8")
+    outside = tmp_path / "secret.ipynb"
+    outside.write_text('{"secret": true}', encoding="utf-8")
+    symlink_nb = ws_dir / "link.ipynb"
+    try:
+        symlink_nb.symlink_to(outside)
+    except OSError:
+        pass  # Windows without Developer Mode may disallow symlink creation
+
+    artifacts = watchdog_daemon.save_workspace_and_logs(
+        autosave_dir=tmp_path / "autosave",
+        workspace_dir=ws_dir,
+        llama_log_file=tmp_path / "missing_llama.log",
+        watchdog_log_file=tmp_path / "missing_wd.log",
+    )
+    assert artifacts.notebook_count == 1

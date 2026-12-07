@@ -9,13 +9,10 @@ services:
         required: false
       - path: ./backend/.env
         required: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
-      - "8000:8000"
-    environment:
-      - AUTH_PROXY_URL=${AUTH_PROXY_URL:-https://auth-proxy-steel.vercel.app}
-      - LOCAL_AUTH_CALLBACK_URL=${LOCAL_AUTH_CALLBACK_URL:-http://localhost:8000/auth/callback}
-      - FRONTEND_ORIGIN=${FRONTEND_ORIGIN:-http://localhost:3000}
-      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,tauri://localhost,http://tauri.localhost}
+      - "127.0.0.1:8000:8000"
     security_opt:
       - no-new-privileges:true
     healthcheck:
@@ -40,7 +37,7 @@ services:
       backend:
         condition: service_healthy
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8000}
       - NEXT_PUBLIC_WS_URL=${NEXT_PUBLIC_WS_URL:-ws://localhost:8000/ws/agent}

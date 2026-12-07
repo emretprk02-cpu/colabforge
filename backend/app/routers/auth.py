@@ -9,7 +9,7 @@ from urllib.parse import urlencode, urlparse, urlunparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.config import Settings, get_settings
 from app.schemas.auth import (
@@ -29,6 +29,7 @@ from app.services.session_store import (
     require_authenticated_session,
     set_session_cookie,
 )
+from app.services.ws_manager import get_ws_manager
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -48,8 +49,21 @@ def _extract_request_hostname(request: Request) -> str:
     if not raw_host:
         host_hdr = (request.headers.get("host") or "").strip()
         if host_hdr:
-            raw_host = host_hdr.split(":", 1)[0]
+            raw_host = urlparse(f"//{host_hdr}").hostname
     return (raw_host or "").strip().lower()
+
+
+def _extract_origin_from_header(raw_header: str) -> str:
+    cleaned = raw_header.strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https", "tauri") or not parsed.netloc:
+        return ""
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return ""
+    return f"{scheme}://{parsed.netloc}".rstrip("/")
 
 
 def _resolve_loopback_targets(request: Request, settings: Settings) -> tuple[str, str]:
@@ -73,19 +87,38 @@ def _resolve_loopback_targets(request: Request, settings: Settings) -> tuple[str
             netloc = f"{req_host}:{parsed_cb.port}" if parsed_cb.port else req_host
             redirect_uri = urlunparse(parsed_cb._replace(netloc=netloc))
 
-    origin_hdr = (request.headers.get("origin") or "").strip().rstrip("/")
     allowed_cors = {origin.rstrip("/") for origin in settings.cors_origins}
+    origin_hdr = _extract_origin_from_header(request.headers.get("origin") or "")
+    referer_origin = _extract_origin_from_header(request.headers.get("referer") or "")
+
     if origin_hdr and origin_hdr in allowed_cors:
         frontend_origin = origin_hdr
-    elif req_host in _LOOPBACK_HOSTS:
-        parsed_fe = urlparse(frontend_origin)
-        fe_scheme = parsed_fe.scheme.lower()
-        fe_host = (parsed_fe.hostname or "").lower()
-        if fe_scheme == "http" and fe_host in _LOOPBACK_HOSTS:
-            candidate_netloc = f"{req_host}:{parsed_fe.port}" if parsed_fe.port else req_host
-            candidate = f"http://{candidate_netloc}"
-            if candidate in allowed_cors:
-                frontend_origin = candidate
+    elif referer_origin and referer_origin in allowed_cors:
+        frontend_origin = referer_origin
+
+    # Enforce loopback host parity between redirect_uri (cookie host) and frontend_origin
+    parsed_cb = urlparse(redirect_uri)
+    cb_scheme = parsed_cb.scheme.lower()
+    cb_host = (parsed_cb.hostname or "").lower()
+    parsed_fe = urlparse(frontend_origin)
+    fe_scheme = parsed_fe.scheme.lower()
+    fe_host = (parsed_fe.hostname or "").lower()
+    if (
+        cb_scheme in ("http", "https")
+        and cb_host in _LOOPBACK_HOSTS
+        and fe_scheme in ("http", "https")
+        and fe_host in _LOOPBACK_HOSTS
+        and fe_host != cb_host
+    ):
+        candidate_netloc = f"{cb_host}:{parsed_fe.port}" if parsed_fe.port else cb_host
+        candidate = f"{fe_scheme}://{candidate_netloc}"
+        if candidate in allowed_cors:
+            frontend_origin = candidate
+        else:
+            default_fe = settings.frontend_origin.rstrip("/")
+            default_parsed = urlparse(default_fe)
+            if (default_parsed.hostname or "").lower() == cb_host and default_fe in allowed_cors:
+                frontend_origin = default_fe
 
     return redirect_uri, frontend_origin
 
@@ -140,6 +173,19 @@ def _clear_oauth_state_cookie(response: Response, settings: Settings) -> None:
     response.delete_cookie(**cookie_kwargs)
 
 
+def _callback_error_response(
+    status_code: int,
+    detail: str,
+    settings: Settings,
+    *,
+    clear_state_cookie: bool = True,
+) -> JSONResponse:
+    resp = JSONResponse(status_code=status_code, content={"detail": detail})
+    if clear_state_cookie:
+        _clear_oauth_state_cookie(resp, settings)
+    return resp
+
+
 @router.get(
     "/login",
     response_model=OAuthLoginUrlResponse,
@@ -187,92 +233,130 @@ async def auth_callback(
     settings: Settings = Depends(get_settings),
     store: SessionStore = Depends(get_session_store),
     http_client: Optional[httpx.AsyncClient] = Depends(get_oauth_http_client),
-) -> RedirectResponse:
+) -> Response:
     reject_sid_in_query(request.query_params)
 
     for forbidden_key in FORBIDDEN_TOKEN_QUERY_KEYS:
         if forbidden_key in request.query_params:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
+            return _callback_error_response(
+                status.HTTP_400_BAD_REQUEST,
+                (
                     f"Raw OAuth token parameter '{forbidden_key}' is strictly forbidden in URL "
                     "query string. Use one-time PKCE exchange_code."
                 ),
+                settings,
+                clear_state_cookie=False,
             )
 
+    cookie_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+
     if error:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Central Auth Proxy returned error: {error}",
+        if cookie_state and state and hmac.compare_digest(cookie_state, state):
+            store.consume_oauth_state(state)
+        return _callback_error_response(
+            status.HTTP_400_BAD_REQUEST,
+            f"Central Auth Proxy returned error: {error}",
+            settings,
         )
     if not exchange_code or not state:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Missing 'exchange_code' or 'state' in auth callback.",
+        return _callback_error_response(
+            status.HTTP_400_BAD_REQUEST,
+            "Missing 'exchange_code' or 'state' in auth callback.",
+            settings,
+            clear_state_cookie=False,
         )
 
-    cookie_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
     if not cookie_state or not hmac.compare_digest(cookie_state, state):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="OAuth pre-login state cookie missing or mismatched (Login CSRF protection).",
+        return _callback_error_response(
+            status.HTTP_400_BAD_REQUEST,
+            "OAuth pre-login state cookie missing or mismatched (Login CSRF protection).",
+            settings,
+            clear_state_cookie=False,
         )
 
     state_record = store.consume_oauth_state(state)
     if state_record is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired OAuth CSRF state token.",
+        return _callback_error_response(
+            status.HTTP_400_BAD_REQUEST,
+            "Invalid or expired OAuth CSRF state token.",
+            settings,
         )
 
     exchange_url = f"{settings.auth_proxy_url.rstrip('/')}/auth/exchange"
 
-    async with managed_http_client(http_client, timeout=20.0) as client:
-        exchange_resp = await client.post(
-            exchange_url,
-            json={
-                "exchange_code": exchange_code,
-                "code_verifier": state_record.code_verifier,
-                "redirect_uri": state_record.redirect_uri or settings.local_auth_callback_url,
-            },
-        )
-        if exchange_resp.status_code != 200:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Central Auth Proxy PKCE exchange failed ({exchange_resp.status_code}).",
+    try:
+        async with managed_http_client(http_client, timeout=20.0) as client:
+            exchange_resp = await client.post(
+                exchange_url,
+                json={
+                    "exchange_code": exchange_code,
+                    "code_verifier": state_record.code_verifier,
+                    "redirect_uri": state_record.redirect_uri or settings.local_auth_callback_url,
+                },
             )
+            if exchange_resp.status_code != 200:
+                return _callback_error_response(
+                    status.HTTP_502_BAD_GATEWAY,
+                    f"Central Auth Proxy PKCE exchange failed ({exchange_resp.status_code}).",
+                    settings,
+                )
 
-        token_payload = exchange_resp.json()
-        access_token = token_payload.get("access_token")
-        if not access_token:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Central Auth Proxy exchange response missing access_token.",
-            )
+            token_payload = exchange_resp.json()
+            access_token = token_payload.get("access_token") if isinstance(token_payload, dict) else None
+            if not access_token:
+                return _callback_error_response(
+                    status.HTTP_502_BAD_GATEWAY,
+                    "Central Auth Proxy exchange response missing access_token.",
+                    settings,
+                )
 
-        userinfo_resp = await client.get(
-            GOOGLE_USERINFO_URL,
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        if userinfo_resp.status_code != 200:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to fetch Google user profile ({userinfo_resp.status_code}).",
+            userinfo_resp = await client.get(
+                GOOGLE_USERINFO_URL,
+                headers={"Authorization": f"Bearer {access_token}"},
             )
-        profile_data = userinfo_resp.json()
+            if userinfo_resp.status_code != 200:
+                return _callback_error_response(
+                    status.HTTP_502_BAD_GATEWAY,
+                    f"Failed to fetch Google user profile ({userinfo_resp.status_code}).",
+                    settings,
+                )
+            profile_data = userinfo_resp.json()
+            if not isinstance(profile_data, dict):
+                return _callback_error_response(
+                    status.HTTP_502_BAD_GATEWAY,
+                    "Google userinfo endpoint returned invalid JSON payload.",
+                    settings,
+                )
+    except (httpx.HTTPError, ValueError):
+        return _callback_error_response(
+            status.HTTP_502_BAD_GATEWAY,
+            "Upstream error while completing Central Auth Proxy PKCE exchange.",
+            settings,
+        )
 
     user = UserProfile(
         id=str(profile_data.get("id") or profile_data.get("sub") or ""),
         email=str(profile_data.get("email", "")),
         name=str(profile_data.get("name") or profile_data.get("email", "Google User")),
         picture=profile_data.get("picture"),
-        verified_email=bool(profile_data.get("verified_email", True)),
+        verified_email=profile_data.get("verified_email") is True,
     )
     if not user.id or not user.email:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Incomplete Google user profile returned by userinfo endpoint.",
+        return _callback_error_response(
+            status.HTTP_502_BAD_GATEWAY,
+            "Incomplete Google user profile returned by userinfo endpoint.",
+            settings,
         )
+    if not user.verified_email:
+        return _callback_error_response(
+            status.HTTP_403_FORBIDDEN,
+            "Google account email must be verified to sign in.",
+            settings,
+        )
+
+    existing_sid = request.cookies.get(settings.session_cookie_name)
+    if existing_sid:
+        store.delete_session(existing_sid)
 
     expires_in = token_payload.get("expires_in")
     session = store.create_session(
@@ -308,56 +392,102 @@ async def auth_refresh(
     store: SessionStore = Depends(get_session_store),
     http_client: Optional[httpx.AsyncClient] = Depends(get_oauth_http_client),
 ) -> TokenRefreshResponse:
-    refresh_token = session.get_refresh_token()
-    if not refresh_token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="No refresh token stored in encrypted session. Please sign in again.",
+    prior_access_token = session.get_access_token()
+    prior_expires_at = session.token_expires_at
+
+    async with store.get_refresh_lock(session.session_id):
+        current_session = store.get_session(session.session_id)
+        if current_session is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session expired or signed out. Please sign in again.",
+            )
+
+        current_access_token = current_session.get_access_token()
+        if current_access_token != prior_access_token or (
+            current_session.token_expires_at is not None
+            and current_session.token_expires_at != prior_expires_at
+        ):
+            remaining_ttl = (
+                max(0, int(current_session.token_expires_at - time.time()))
+                if current_session.token_expires_at is not None
+                else 3600
+            )
+            return TokenRefreshResponse(
+                ok=True,
+                expires_in=remaining_ttl,
+                refreshed_at=current_session.updated_at,
+                message="Access token already refreshed",
+            )
+
+        refresh_token = current_session.get_refresh_token()
+        if not refresh_token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="No refresh token stored in encrypted session. Please sign in again.",
+            )
+
+        refresh_url = f"{settings.auth_proxy_url.rstrip('/')}/auth/refresh"
+        try:
+            async with managed_http_client(http_client, timeout=20.0) as client:
+                resp = await client.post(
+                    refresh_url,
+                    json={"refresh_token": refresh_token},
+                )
+        except httpx.HTTPError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to reach Central Auth Proxy during token refresh.",
+            )
+
+        if resp.status_code == 401:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token was rejected by Central Auth Proxy. Please sign in again.",
+            )
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Central Auth Proxy token refresh failed ({resp.status_code}).",
+            )
+
+        try:
+            payload = resp.json()
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Central Auth Proxy refresh endpoint returned malformed JSON.",
+            )
+
+        new_access_token = payload.get("access_token") if isinstance(payload, dict) else None
+        if not new_access_token:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Central Auth Proxy refresh response missing access_token.",
+            )
+
+        raw_expires = payload.get("expires_in", 3600)
+        expires_in = max(0, int(raw_expires)) if isinstance(raw_expires, (int, float)) else 3600
+        refreshed_at = time.time()
+
+        updated = store.update_tokens(
+            session.session_id,
+            access_token=new_access_token,
+            refresh_token=payload.get("refresh_token"),
+            expires_in=expires_in,
         )
+        if updated is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session was terminated during token refresh. Please sign in again.",
+            )
 
-    refresh_url = f"{settings.auth_proxy_url.rstrip('/')}/auth/refresh"
-    async with managed_http_client(http_client, timeout=20.0) as client:
-        resp = await client.post(
-            refresh_url,
-            json={"refresh_token": refresh_token},
+        return TokenRefreshResponse(
+            ok=True,
+            expires_in=expires_in,
+            refreshed_at=refreshed_at,
+            message="Access token refreshed via Central Auth Proxy",
         )
-
-    if resp.status_code == 401:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token was rejected by Central Auth Proxy. Please sign in again.",
-        )
-    if resp.status_code != 200:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Central Auth Proxy token refresh failed ({resp.status_code}).",
-        )
-
-    payload = resp.json()
-    new_access_token = payload.get("access_token")
-    if not new_access_token:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Central Auth Proxy refresh response missing access_token.",
-        )
-
-    raw_expires = payload.get("expires_in", 3600)
-    expires_in = max(0, int(raw_expires)) if isinstance(raw_expires, (int, float)) else 3600
-    refreshed_at = time.time()
-
-    store.update_tokens(
-        session.session_id,
-        access_token=new_access_token,
-        refresh_token=payload.get("refresh_token"),
-        expires_in=expires_in,
-    )
-
-    return TokenRefreshResponse(
-        ok=True,
-        expires_in=expires_in,
-        refreshed_at=refreshed_at,
-        message="Access token refreshed via Central Auth Proxy",
-    )
 
 
 @router.post("/logout", response_model=LogoutResponse)
@@ -369,5 +499,10 @@ async def auth_logout(
 ) -> LogoutResponse:
     session_id = extract_session_id_from_request(request, settings)
     store.delete_session(session_id)
+    if session_id:
+        ws_manager = get_ws_manager()
+        close_fn = getattr(ws_manager, "close_session_connections", None)
+        if callable(close_fn):
+            await close_fn(session_id)
     clear_session_cookie(response, settings)
     return LogoutResponse(ok=True, message="Signed out successfully")

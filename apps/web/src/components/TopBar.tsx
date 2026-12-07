@@ -48,12 +48,13 @@ export function TopBar({
   const wsStatus = useIdeStore((s) => s.wsStatus);
   const activeNotebook = useIdeStore((s) => s.activeNotebook);
 
+  const isStopping = runtime?.state === "stopping";
   const isRunning =
     runtime?.state === "running" || runtime?.state === "warning_25m";
   const isStartingOrStopping =
     runtimeBusy ||
     runtime?.state === "starting" ||
-    runtime?.state === "stopping";
+    isStopping;
 
   const gpu = runtime?.gpu ?? null;
   const systemRamTotalGb = runtime?.system_ram_total_gb ?? null;
@@ -131,18 +132,25 @@ export function TopBar({
           {/* WS Indicator */}
           <button
             type="button"
-            onClick={wsStatus !== "connected" ? onReconnectWs : undefined}
+            disabled={wsStatus === "connected" || wsStatus === "connecting"}
+            onClick={
+              wsStatus !== "connected" && wsStatus !== "connecting"
+                ? onReconnectWs
+                : undefined
+            }
             title={
               wsStatus === "connected"
                 ? "WebSocket bağlı (/ws/agent)"
-                : "WebSocket yeniden bağlan"
+                : wsStatus === "connecting"
+                  ? "WebSocket bağlanıyor..."
+                  : "WebSocket yeniden bağlan"
             }
             className={cn(
               "flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition",
               wsStatus === "connected"
                 ? "cursor-default text-zinc-400"
                 : wsStatus === "connecting"
-                  ? "bg-amber-500/10 text-amber-300"
+                  ? "cursor-default bg-amber-500/10 text-amber-300"
                   : "bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
             )}
           >
@@ -287,24 +295,31 @@ export function TopBar({
                     : "GPU Profili Bekleniyor"}
                 </option>
               ) : (
-                runtimeSpecs.map((spec) => {
-                  const optionVal = `${spec.accelerator}::${spec.shape}`;
-                  return (
-                    <option
-                      key={optionVal}
-                      value={optionVal}
-                      disabled={!spec.eligible}
-                      className="bg-[#11151c] text-zinc-100"
-                    >
-                      {spec.eligible ? spec.label : `${spec.label} (Kilitli)`}
+                <>
+                  {!selectedSpecValue && (
+                    <option value="" disabled className="bg-[#11151c] text-zinc-400">
+                      Uygun GPU bulunamadı
                     </option>
-                  );
-                })
+                  )}
+                  {runtimeSpecs.map((spec) => {
+                    const optionVal = `${spec.accelerator}::${spec.shape}`;
+                    return (
+                      <option
+                        key={optionVal}
+                        value={optionVal}
+                        disabled={!spec.eligible}
+                        className="bg-[#11151c] text-zinc-100"
+                      >
+                        {spec.eligible ? spec.label : `${spec.label} (Kilitli)`}
+                      </option>
+                    );
+                  })}
+                </>
               )}
             </select>
           </div>
 
-          {!isRunning ? (
+          {!isRunning && !isStopping ? (
             <button
               type="button"
               onClick={onStartRuntime}
@@ -325,7 +340,7 @@ export function TopBar({
             >
               <Square className="h-3 w-3 fill-current" />
               <span>
-                {isStartingOrStopping ? "Durduruluyor..." : "Oturumu Durdur"}
+                {isStopping || runtimeBusy ? "Durduruluyor..." : "Oturumu Durdur"}
               </span>
             </button>
           )}
@@ -396,7 +411,7 @@ export function TopBar({
       )}
 
       {/* Runtime Error Inline Strip */}
-      {runtimeError && !showWarningBanner && (
+      {runtimeError && (
         <div
           role="alert"
           className="flex items-center justify-between gap-2 border-b border-rose-500/30 bg-rose-500/10 px-4 py-1.5 text-xs text-rose-200"

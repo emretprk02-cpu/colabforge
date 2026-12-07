@@ -51,6 +51,8 @@ export interface StoreEnvConfig {
 
 export type StoreBackendKind = "cloudflare_kv" | "upstash_rest_kv" | "stateless_aes_gcm";
 
+export const MAX_WARM_CONSUMED_JTIS = 10_000;
+
 /**
  * Warm-instance JTI replay guard used in Zero-DB Stateless AES-256-GCM mode.
  * Maps consumed JTI -> expiration timestamp (ms) so warm serverless instances reject replays immediately.
@@ -63,6 +65,27 @@ function pruneExpiredJtis(cache: Map<string, number>, nowMs: number): void {
       cache.delete(jti);
     }
   }
+}
+
+function recordConsumedJti(
+  cache: Map<string, number>,
+  jti: string,
+  expiresAt: number,
+  nowMs: number
+): boolean {
+  pruneExpiredJtis(cache, nowMs);
+  if (cache.has(jti)) {
+    return false;
+  }
+  while (cache.size >= MAX_WARM_CONSUMED_JTIS) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    cache.delete(oldestKey);
+  }
+  cache.set(jti, expiresAt);
+  return true;
 }
 
 export function resetWarmReplayCache(): void {
@@ -149,8 +172,16 @@ function resolveKvStore(env: StoreEnvConfig, fetchFn: typeof fetch): AuthKVStore
 }
 
 function resolveEncryptionSecret(env: StoreEnvConfig): string {
-  const secret =
-    env.AUTH_PROXY_ENCRYPTION_KEY?.trim() || env.GOOGLE_CLIENT_SECRET?.trim() || "";
+  const explicitKey = env.AUTH_PROXY_ENCRYPTION_KEY?.trim();
+  if (explicitKey) {
+    if (new TextEncoder().encode(explicitKey).length < 16) {
+      throw new Error(
+        "AUTH_PROXY_ENCRYPTION_KEY must be at least 16 bytes for stateless AES-256-GCM."
+      );
+    }
+    return explicitKey;
+  }
+  const secret = env.GOOGLE_CLIENT_SECRET?.trim() || "";
   if (!secret) {
     throw new Error(
       "Stateless AES-256-GCM store requires AUTH_PROXY_ENCRYPTION_KEY or GOOGLE_CLIENT_SECRET."
@@ -316,12 +347,8 @@ export async function redeemProxyStateToken(
   }
 
   const replayCache = opts.replayCache ?? defaultWarmConsumedJtis;
-  pruneExpiredJtis(replayCache, nowMs);
-  if (parsed.jti) {
-    if (replayCache.has(parsed.jti)) {
-      return null;
-    }
-    replayCache.set(parsed.jti, parsed.expires_at);
+  if (parsed.jti && !recordConsumedJti(replayCache, parsed.jti, parsed.expires_at, nowMs)) {
+    return null;
   }
   return parsed;
 }
@@ -371,12 +398,8 @@ export async function redeemExchangeCodeToken(
   }
 
   const replayCache = opts.replayCache ?? defaultWarmConsumedJtis;
-  pruneExpiredJtis(replayCache, nowMs);
-  if (parsed.jti) {
-    if (replayCache.has(parsed.jti)) {
-      return null;
-    }
-    replayCache.set(parsed.jti, parsed.expires_at);
+  if (parsed.jti && !recordConsumedJti(replayCache, parsed.jti, parsed.expires_at, nowMs)) {
+    return null;
   }
   return parsed;
 }

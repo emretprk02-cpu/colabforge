@@ -5,7 +5,7 @@ echo.
 echo [ColabForge] Ortam hazirlaniyor (Python 3.12 / Node.js 22 / bagimliliklar eksikse otomatik kurulur)...
 echo [ColabForge] Ilk kurulum internet hizina bagli olarak 1-3 dakika surebilir.
 echo.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-desktop-app.ps1"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-desktop-app.ps1"
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo [HATA] Kurulum sirasinda bir sorun olustu. Yukaridaki hata mesajini kontrol edin.
@@ -14,4 +14,4 @@ if %ERRORLEVEL% NEQ 0 (
 )
 echo.
 echo [TAMAM] Kurulum tamamlandi! Masaustundeki "ColabForge" logosuna cift tiklayarak uygulamayi acabilirsiniz.
-timeout /t 4 >nul
+ping -n 4 127.0.0.1 >nul

@@ -7,6 +7,7 @@ import {
 import {
   RedirectValidationError,
   buildCallbackRedirectUrl,
+  normalizeExactCallbackUri,
   validateRedirectUri,
 } from "./redirect.js";
 import {
@@ -33,6 +34,47 @@ export const REQUIRED_GOOGLE_SCOPES: readonly string[] = [
 
 const CLIENT_STATE_MAX_LEN = 256;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 60;
+const MAX_RATE_LIMIT_KEYS = 5_000;
+const rateLimitBuckets = new Map<string, number[]>();
+
+export function resetRateLimitCache(): void {
+  rateLimitBuckets.clear();
+}
+
+function resolveRateLimitClientKey(request: Request): string {
+  const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (cfIp) return cfIp;
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return forwarded || "unknown";
+}
+
+function isRateLimited(request: Request, routeKey: string, nowMs: number): boolean {
+  const bucketKey = `${routeKey}:${resolveRateLimitClientKey(request)}`;
+  const windowStart = nowMs - RATE_LIMIT_WINDOW_MS;
+  const existing = rateLimitBuckets.get(bucketKey);
+  const recent = existing
+    ? existing.filter((ts) => ts > windowStart && ts <= nowMs)
+    : [];
+
+  if (recent.length >= RATE_LIMIT_MAX_REQUESTS) {
+    rateLimitBuckets.set(bucketKey, recent);
+    return true;
+  }
+
+  recent.push(nowMs);
+  if (!existing && rateLimitBuckets.size >= MAX_RATE_LIMIT_KEYS) {
+    const oldestKey = rateLimitBuckets.keys().next().value;
+    if (oldestKey !== undefined) {
+      rateLimitBuckets.delete(oldestKey);
+    }
+  }
+  rateLimitBuckets.set(bucketKey, recent);
+  return false;
+}
 
 export interface Env extends StoreEnvConfig {
   AUTH_STORE?: AuthKVStore;
@@ -65,6 +107,7 @@ function securityHeaders(extra?: Record<string, string>): Headers {
   const headers = new Headers({
     "Cache-Control": "no-store",
     Pragma: "no-cache",
+    "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
@@ -178,7 +221,7 @@ async function handleLogin(
   if (!isValidPkceChallenge(codeChallenge)) {
     return errorResponse(
       "invalid_pkce",
-      "A valid PKCE S256 'code_challenge' (43-128 base64url characters) is required.",
+      "A valid PKCE S256 'code_challenge' (43 base64url characters) is required.",
       400
     );
   }
@@ -239,8 +282,28 @@ async function handleGoogleCallback(
   nowMs: number,
   replayCache?: Map<string, number>
 ): Promise<Response> {
-  const oauthError = requestUrl.searchParams.get("error");
+  const oauthError = requestUrl.searchParams.get("error")?.trim();
+  const proxyState = requestUrl.searchParams.get("state")?.trim();
   if (oauthError) {
+    if (proxyState) {
+      try {
+        const storedState = await redeemProxyStateToken(env, proxyState, {
+          fetchFn,
+          nowMs,
+          replayCache,
+        });
+        if (storedState) {
+          const errorRedirect = new URL(storedState.redirect_uri);
+          errorRedirect.searchParams.set("error", oauthError);
+          if (storedState.client_state && storedState.client_state.length > 0) {
+            errorRedirect.searchParams.set("state", storedState.client_state);
+          }
+          return redirectResponse(errorRedirect.toString());
+        }
+      } catch {
+        // Fall through to safe JSON error response if state store/encryption is unavailable
+      }
+    }
     return errorResponse(
       "google_oauth_error",
       `Google OAuth authorization failed: ${oauthError}`,
@@ -249,7 +312,6 @@ async function handleGoogleCallback(
   }
 
   const code = requestUrl.searchParams.get("code")?.trim();
-  const proxyState = requestUrl.searchParams.get("state")?.trim();
   if (!code || !proxyState) {
     return errorResponse(
       "invalid_callback",
@@ -340,7 +402,7 @@ async function handleGoogleCallback(
       refresh_token: tokenData.refresh_token,
       expires_in: typeof tokenData.expires_in === "number" ? tokenData.expires_in : 3600,
       token_type: tokenData.token_type || "Bearer",
-      scope: tokenData.scope || REQUIRED_GOOGLE_SCOPES.join(" "),
+      scope: tokenData.scope ?? "",
       code_challenge: storedState.code_challenge,
       redirect_uri: storedState.redirect_uri,
     },
@@ -409,6 +471,17 @@ async function handleExchange(
     );
   }
 
+  let canonicalRedirectUri: string;
+  try {
+    canonicalRedirectUri = normalizeExactCallbackUri(redirectUri);
+  } catch (err) {
+    const msg =
+      err instanceof RedirectValidationError
+        ? err.message
+        : "Invalid redirect_uri parameter.";
+    return errorResponse("invalid_redirect_uri", msg, 400);
+  }
+
   // Consume single-use exchange_code immediately (enforces 60s TTL and prevents replay/brute-force)
   const stored = await redeemExchangeCodeToken(env, exchangeCode, {
     fetchFn,
@@ -423,7 +496,7 @@ async function handleExchange(
     );
   }
 
-  if (!timingSafeEqualStrings(stored.redirect_uri, redirectUri)) {
+  if (!timingSafeEqualStrings(stored.redirect_uri, canonicalRedirectUri)) {
     return errorResponse(
       "redirect_uri_mismatch",
       "Provided 'redirect_uri' does not match the original authorization request.",
@@ -549,7 +622,7 @@ async function handleRefresh(
       refresh_token: tokenData.refresh_token ?? null,
       expires_in: typeof tokenData.expires_in === "number" ? tokenData.expires_in : 3600,
       token_type: tokenData.token_type || "Bearer",
-      scope: tokenData.scope || REQUIRED_GOOGLE_SCOPES.join(" "),
+      scope: tokenData.scope ?? "",
     },
     200
   );
@@ -576,6 +649,14 @@ export async function handleRequest(
   if (pathname === "/auth/login") {
     if (method === "OPTIONS") return optionsResponse("GET, OPTIONS");
     if (method !== "GET") return methodNotAllowedResponse("GET, OPTIONS", "/auth/login");
+    if (isRateLimited(request, "/auth/login", nowMs)) {
+      return errorResponse(
+        "rate_limit_exceeded",
+        "Too many login requests. Please try again later.",
+        429,
+        { "Retry-After": "60" }
+      );
+    }
     return handleLogin(url, env, fetchFn, nowMs, replayCache);
   }
 
@@ -596,6 +677,14 @@ export async function handleRequest(
   if (pathname === "/auth/refresh") {
     if (method === "OPTIONS") return optionsResponse("POST, OPTIONS");
     if (method !== "POST") return methodNotAllowedResponse("POST, OPTIONS", "/auth/refresh");
+    if (isRateLimited(request, "/auth/refresh", nowMs)) {
+      return errorResponse(
+        "rate_limit_exceeded",
+        "Too many refresh requests. Please try again later.",
+        429,
+        { "Retry-After": "60" }
+      );
+    }
     return handleRefresh(request, env, fetchFn);
   }
 

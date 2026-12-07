@@ -105,6 +105,8 @@ class IdleSignalRequest(BaseModel):
     saved_notebook_path: Optional[str] = Field(default=None)
     saved_log_path: Optional[str] = Field(default=None)
     reason: Optional[str] = Field(default=None)
+    session_id: Optional[str] = Field(default=None)
+    runtime_session_id: Optional[str] = Field(default=None)
 
 
 class IdleSignalAck(BaseModel):

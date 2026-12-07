@@ -85,6 +85,21 @@ function ThinkingAccordion({ message }: { message: AgentChatMessage }) {
   );
 }
 
+function normalizePosixPath(rawPath: string): string {
+  const normalizedSlashes = rawPath.replace(/\\/g, "/").trim();
+  const parts = normalizedSlashes.split("/");
+  const stack: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      stack.pop();
+    } else {
+      stack.push(part);
+    }
+  }
+  return `/${stack.join("/")}`;
+}
+
 function ApprovalCard({
   request,
   onRespond,
@@ -95,9 +110,11 @@ function ApprovalCard({
   onInspectDiff: (requestId: string) => void;
 }) {
   const [denyReason, setDenyReason] = useState("");
+  const normalizedTargetPath = normalizePosixPath(request.target_path);
   const isDriveProtected =
     request.requires_drive_protection ||
-    request.target_path.startsWith("/content/drive");
+    normalizedTargetPath === "/content/drive" ||
+    normalizedTargetPath.startsWith("/content/drive/");
 
   const hasDiff = request.diff_before !== null || request.diff_after !== null;
 
@@ -222,7 +239,9 @@ export function RightAgentPanel({
   const setActiveDiffId = useIdeStore((s) => s.setActiveDiffId);
 
   const [promptInput, setPromptInput] = useState("");
+  const chatContainerRef = useRef<HTMLDivElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
 
   const compatibleModels = useMemo(
     () => modelsCatalog?.models.filter((m) => m.compatible) ?? [],
@@ -234,8 +253,16 @@ export function RightAgentPanel({
     [messages]
   );
 
+  const handleChatScroll = () => {
+    const el = chatContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottomRef.current = distanceFromBottom <= 80;
+  };
+
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (!isNearBottomRef.current) return;
+    chatEndRef.current?.scrollIntoView({ behavior: "auto" });
   }, [messages, pendingApprovals.length]);
 
   const handleInspectDiff = (requestId: string) => {
@@ -415,7 +442,11 @@ export function RightAgentPanel({
       )}
 
       {/* Streaming Chat History */}
-      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+      <div
+        ref={chatContainerRef}
+        onScroll={handleChatScroll}
+        className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3"
+      >
         {messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2.5 px-4 text-center">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/[0.04] text-zinc-400">
@@ -513,7 +544,11 @@ export function RightAgentPanel({
             value={promptInput}
             onChange={(e) => setPromptInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (
+                e.key === "Enter" &&
+                !e.shiftKey &&
+                !e.nativeEvent.isComposing
+              ) {
                 e.preventDefault();
                 handleSubmit();
               }
