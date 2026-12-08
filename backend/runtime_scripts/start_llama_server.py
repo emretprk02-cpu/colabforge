@@ -61,7 +61,7 @@ COMMON_LLAMA_SERVER_PATHS = (
     "/usr/bin/llama-server",
 )
 DEFAULT_LLAMA_BIN_DIR = "/content/bin"
-LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15"
 _TRUSTED_RELEASE_HOSTS = ("api.github.com", "github.com", "githubusercontent.com")
 
 
@@ -309,8 +309,131 @@ def _is_trusted_release_url(url: str) -> bool:
     parsed = urllib.parse.urlsplit(url.strip())
     if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
         return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
     host = (parsed.hostname or "").lower().rstrip(".")
     return any(host == d or host.endswith(f".{d}") for d in _TRUSTED_RELEASE_HOSTS)
+
+
+class _ReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Ensure GitHub release API and asset redirects stay on trusted HTTPS origins."""
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_307
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        for header_name in list(redirected.headers.keys()):
+            if header_name.lower() == "authorization":
+                del redirected.headers[header_name]
+        for header_name in list(redirected.unredirected_hdrs.keys()):
+            if header_name.lower() == "authorization":
+                del redirected.unredirected_hdrs[header_name]
+        if not _is_trusted_release_url(redirected.full_url):
+            raise urllib.error.URLError(
+                f"Blocked redirect to untrusted release URL: {redirected.full_url}"
+            )
+        return redirected
+
+
+def _build_release_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_ReleaseRedirectHandler())
+
+
+def _is_safe_so_basename(name: str) -> bool:
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or name in (".", "..")
+    ):
+        return False
+    return name.endswith(".so") or ".so." in name
+
+
+def _extract_release_archive(archive_path: Path, bin_dir: Path) -> None:
+    """Extract llama-server, shared .so libraries, and safe intra-archive .so SONAME symlinks."""
+    resolved_bin_dir = bin_dir.resolve()
+    extracted_files: set[str] = set()
+    pending_symlinks: list[tuple[str, str]] = []
+
+    with tarfile.open(archive_path, "r:gz") as tar:
+        for member in tar.getmembers():
+            if ".." in member.name:
+                continue
+            member_name = Path(member.name).name
+            if not member_name or member_name in (".", ".."):
+                continue
+
+            if member.issym():
+                target_name = member.linkname.strip()
+                if _is_safe_so_basename(member_name) and _is_safe_so_basename(target_name):
+                    pending_symlinks.append((member_name, target_name))
+                continue
+
+            if not member.isfile() or member.islnk():
+                continue
+
+            if member_name == "llama-server" or _is_safe_so_basename(member_name):
+                extracted = tar.extractfile(member)
+                if extracted is None:
+                    continue
+                dst = bin_dir / member_name
+                tmp_dst = bin_dir / f".{member_name}.tmp"
+                with tmp_dst.open("wb") as dst_f:
+                    shutil.copyfileobj(extracted, dst_f)
+                os.chmod(tmp_dst, 0o755)
+                os.replace(tmp_dst, dst)
+                extracted_files.add(member_name)
+
+    known_names = extracted_files | {link_name for link_name, _ in pending_symlinks}
+    symlink_map = dict(pending_symlinks)
+    created_links: list[Path] = []
+    for link_name, target_name in pending_symlinks:
+        if target_name not in known_names:
+            continue
+        dst = bin_dir / link_name
+        if dst.exists() and not dst.is_symlink():
+            continue
+        tmp_link = bin_dir / f".{link_name}.tmp"
+        tmp_link.unlink(missing_ok=True)
+        try:
+            os.symlink(target_name, tmp_link)
+            os.replace(tmp_link, dst)
+            created_links.append(dst)
+        except OSError:
+            tmp_link.unlink(missing_ok=True)
+            resolved_name = target_name
+            for _ in range(10):
+                if resolved_name in extracted_files or resolved_name not in symlink_map:
+                    break
+                resolved_name = symlink_map[resolved_name]
+            src_target = bin_dir / resolved_name
+            if src_target.is_file():
+                shutil.copy2(src_target, tmp_link)
+                os.replace(tmp_link, dst)
+
+    for link_path in created_links:
+        try:
+            resolved_target = link_path.resolve(strict=True)
+            if resolved_target.parent != resolved_bin_dir or not resolved_target.is_file():
+                link_path.unlink(missing_ok=True)
+        except OSError:
+            link_path.unlink(missing_ok=True)
 
 
 def provision_llama_server_binary(install_dir: str | Path = DEFAULT_LLAMA_BIN_DIR) -> str:
@@ -323,9 +446,15 @@ def provision_llama_server_binary(install_dir: str | Path = DEFAULT_LLAMA_BIN_DI
             "Automatic llama-server binary provisioning is only supported on Linux Colab VMs."
         )
 
+    if not _is_trusted_release_url(LLAMA_CPP_RELEASES_API):
+        raise urllib.error.URLError(
+            f"Untrusted llama.cpp releases API URL: {LLAMA_CPP_RELEASES_API}"
+        )
+
     bin_dir = Path(install_dir)
     bin_dir.mkdir(parents=True, exist_ok=True)
     target_bin = bin_dir / "llama-server"
+    opener = _build_release_opener()
 
     req = urllib.request.Request(
         LLAMA_CPP_RELEASES_API,
@@ -335,36 +464,46 @@ def provision_llama_server_binary(install_dir: str | Path = DEFAULT_LLAMA_BIN_DI
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=30.0) as resp:
-        release = json.loads(resp.read().decode("utf-8"))
+    with opener.open(req, timeout=30.0) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
 
-    assets = release.get("assets") or []
+    releases = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
     arch = platform.machine().lower()
     arch_token = "arm64" if "aarch64" in arch or "arm64" in arch else "x64"
     preferred_url: str | None = None
     fallback_url: str | None = None
 
-    for asset in assets:
-        if not isinstance(asset, dict):
+    for release in releases:
+        if not isinstance(release, dict):
             continue
-        name = str(asset.get("name", "")).lower()
-        dl_url = str(asset.get("browser_download_url", ""))
-        if not dl_url or not _is_trusted_release_url(dl_url):
-            continue
-        if not (name.endswith(".tar.gz") or name.endswith(".tgz")):
-            continue
-        if "ubuntu" in name and arch_token in name:
-            if "cuda" in name or "cu12" in name:
-                preferred_url = dl_url
-                break
-            if fallback_url is None:
-                fallback_url = dl_url
+        assets = release.get("assets") or []
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name", "")).lower()
+            dl_url = str(asset.get("browser_download_url", ""))
+            if not dl_url or not _is_trusted_release_url(dl_url):
+                continue
+            if not name.startswith("llama-"):
+                continue
+            if not (name.endswith(".tar.gz") or name.endswith(".tgz")):
+                continue
+            if "ubuntu" in name and arch_token in name:
+                if "cuda" in name or "cu12" in name:
+                    preferred_url = dl_url
+                    break
+                if fallback_url is None:
+                    fallback_url = dl_url
+        if preferred_url:
+            break
 
     chosen_url = preferred_url or fallback_url
     if not chosen_url:
         raise FileNotFoundError(
             "No compatible prebuilt Linux llama-server release archive found on GitHub."
         )
+    if not _is_trusted_release_url(chosen_url):
+        raise urllib.error.URLError(f"Untrusted llama-server release archive URL: {chosen_url}")
 
     _log(f"Provisioning llama-server binary from {chosen_url} into {bin_dir}...")
     with tempfile.TemporaryDirectory(prefix="llama_prov_") as tmpdir:
@@ -374,26 +513,10 @@ def provision_llama_server_binary(install_dir: str | Path = DEFAULT_LLAMA_BIN_DI
             headers={"User-Agent": "colab-agent-ide/2.0"},
             method="GET",
         )
-        with urllib.request.urlopen(dl_req, timeout=180.0) as resp, archive_path.open("wb") as out_f:
+        with opener.open(dl_req, timeout=180.0) as resp, archive_path.open("wb") as out_f:
             shutil.copyfileobj(resp, out_f)
 
-        with tarfile.open(archive_path, "r:gz") as tar:
-            for member in tar.getmembers():
-                if not member.isfile() or member.issym() or member.islnk():
-                    continue
-                member_name = Path(member.name).name
-                if not member_name or ".." in member.name:
-                    continue
-                if member_name == "llama-server" or member_name.endswith(".so") or ".so." in member_name:
-                    extracted = tar.extractfile(member)
-                    if extracted is None:
-                        continue
-                    dst = bin_dir / member_name
-                    tmp_dst = bin_dir / f".{member_name}.tmp"
-                    with tmp_dst.open("wb") as dst_f:
-                        shutil.copyfileobj(extracted, dst_f)
-                    os.chmod(tmp_dst, 0o755)
-                    os.replace(tmp_dst, dst)
+        _extract_release_archive(archive_path, bin_dir)
 
     if not target_bin.is_file() or not os.access(target_bin, os.X_OK):
         raise FileNotFoundError(
@@ -415,6 +538,18 @@ def ensure_llama_server_binary(
         return provision_llama_server_binary(install_dir=install_dir)
 
 
+def _build_llama_subprocess_env(resolved_bin: str) -> dict[str, str]:
+    """Prepend `Path(resolved_bin).parent` to LD_LIBRARY_PATH for bundled .so dependencies."""
+    env = dict(os.environ)
+    bin_dir = str(Path(resolved_bin).parent)
+    existing = env.get("LD_LIBRARY_PATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    if bin_dir and (not parts or parts[0] != bin_dir):
+        parts = [bin_dir] + [p for p in parts if p != bin_dir]
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(parts)
+    return env
+
+
 def detect_flash_attn_args(llama_bin: str) -> list[str]:
     """Probe ``llama-server --help`` to select ``--flash-attn on`` vs legacy ``--flash-attn``."""
     try:
@@ -424,6 +559,7 @@ def detect_flash_attn_args(llama_bin: str) -> list[str]:
             text=True,
             timeout=5,
             check=False,
+            env=_build_llama_subprocess_env(llama_bin),
         )
         help_text = f"{proc.stdout}\n{proc.stderr}"
         if re.search(r"--flash-attn[^\n]*(?:on\|off|on,\s*off|\[on\|off|auto)", help_text, re.IGNORECASE):
@@ -730,6 +866,7 @@ def start_llama_server(
     popen_kwargs: dict[str, object] = {
         "stdin": subprocess.DEVNULL,
         "close_fds": True,
+        "env": _build_llama_subprocess_env(resolved_bin),
     }
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True

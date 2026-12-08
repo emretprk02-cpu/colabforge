@@ -39,9 +39,16 @@ STARTED_FRONTEND_PID=""
 kill_pid_and_children() {
     local pid="$1"
     [ -n "$pid" ] || return 0
-    if command -v pkill >/dev/null 2>&1; then
-        pkill -P "$pid" 2>/dev/null || true
+    local child=""
+    local children=""
+    if command -v pgrep >/dev/null 2>&1; then
+        children="$(pgrep -P "$pid" 2>/dev/null || true)"
+    elif command -v ps >/dev/null 2>&1; then
+        children="$(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$pid" '$2 == p { print $1 }' || true)"
     fi
+    for child in $children; do
+        kill_pid_and_children "$child"
+    done
     if kill -0 "$pid" 2>/dev/null; then
         kill "$pid" 2>/dev/null || true
     fi
@@ -103,6 +110,8 @@ import re
 import secrets
 import shutil
 import sys
+
+os.umask(0o077)
 
 root_env, root_example, backend_env, backend_example = sys.argv[1:5]
 default_proxy = "https://auth-proxy-steel.vercel.app"
@@ -466,14 +475,14 @@ if BROWSER_EXE="$(find_browser_exe)"; then
 
     i=0
     while [ "$i" -lt 16 ]; do
-        if command -v pgrep >/dev/null 2>&1 && pgrep -f "$PROFILE_PATTERN" >/dev/null 2>&1; then
+        if command -v pgrep >/dev/null 2>&1 && pgrep -f -- "$PROFILE_PATTERN" >/dev/null 2>&1; then
             break
         fi
         sleep 0.5
         i=$((i + 1))
     done
 
-    while kill -0 "$APP_PID" 2>/dev/null || { command -v pgrep >/dev/null 2>&1 && pgrep -f "$PROFILE_PATTERN" >/dev/null 2>&1; }; do
+    while kill -0 "$APP_PID" 2>/dev/null || { command -v pgrep >/dev/null 2>&1 && pgrep -f -- "$PROFILE_PATTERN" >/dev/null 2>&1; }; do
         sleep 2
     done
 else
@@ -484,14 +493,18 @@ else
     else
         echo "[ColabForge] Open $APP_URL in your browser."
     fi
-    echo "[ColabForge] Running at $APP_URL (press Ctrl+C to stop)."
-    while true; do
-        if [ -n "$STARTED_BACKEND_PID" ] && ! kill -0 "$STARTED_BACKEND_PID" 2>/dev/null; then
-            break
-        fi
-        if [ -n "$STARTED_FRONTEND_PID" ] && ! kill -0 "$STARTED_FRONTEND_PID" 2>/dev/null; then
-            break
-        fi
-        sleep 2
-    done
+    if [ -n "$STARTED_BACKEND_PID" ] || [ -n "$STARTED_FRONTEND_PID" ]; then
+        echo "[ColabForge] Running at $APP_URL (press Ctrl+C to stop)."
+        while true; do
+            if [ -n "$STARTED_BACKEND_PID" ] && ! kill -0 "$STARTED_BACKEND_PID" 2>/dev/null; then
+                break
+            fi
+            if [ -n "$STARTED_FRONTEND_PID" ] && ! kill -0 "$STARTED_FRONTEND_PID" 2>/dev/null; then
+                break
+            fi
+            sleep 2
+        done
+    else
+        echo "[ColabForge] Opened $APP_URL in your browser."
+    fi
 fi

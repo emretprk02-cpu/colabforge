@@ -8,8 +8,8 @@ WORKDIR /app
 
 RUN groupadd --system appgroup && useradd --system --gid appgroup --create-home appuser
 
-COPY requirements-runtime.txt requirements.txt /app/
-RUN pip install --upgrade pip && pip install -r /app/requirements.txt
+COPY requirements-runtime.txt /app/
+RUN pip install --upgrade pip && pip install -r /app/requirements-runtime.txt
 
 COPY app /app/app
 COPY runtime_scripts /app/runtime_scripts

@@ -7,7 +7,7 @@ class UserProfile(BaseModel):
     email: str = Field(..., description="Google account email")
     name: str = Field(..., description="Display name")
     picture: Optional[str] = Field(default=None, description="Avatar URL")
-    verified_email: bool = Field(default=True, description="Whether Google verified the email")
+    verified_email: bool = Field(default=False, description="Whether Google verified the email")
 
 
 class OAuthLoginUrlResponse(BaseModel):

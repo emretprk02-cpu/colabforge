@@ -539,11 +539,11 @@ async def test_bootstrap_runtime_scripts_uploads_real_scripts_and_spawns_watchdo
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(mcp_handler)),
     )
 
-    # 1) Valid watchdog secret + callback URL -> uploads all 3 real scripts and spawns watchdog via env
+    # 1) Valid watchdog secret + non-loopback callback URL -> uploads scripts, spawns watchdog via env, purges In/_ih
     res = await bridge.bootstrap_runtime_scripts(
         access_token="ya29.tok",
         runtime_session_id="rt-boot-1",
-        backend_callback_url="http://localhost:8000",
+        backend_callback_url="https://backend.example.com",
         watchdog_secret="real-watchdog-secret-42",
     )
     assert res.status == "ok"
@@ -555,20 +555,40 @@ async def test_bootstrap_runtime_scripts_uploads_real_scripts_and_spawns_watchdo
     assert "0o755" in code
     assert "os.replace(_tmp, _dst)" in code
     assert "'--spawn'" in code
+    assert "'--restart'" in code
+    assert "'--backend-url'" in code
     assert "WATCHDOG_SHARED_SECRET" in code
+    assert "'_ih'" in code
     assert "--watchdog-secret" not in code
 
-    # 2) Placeholder/empty watchdog secret -> uploads scripts without spawning watchdog
-    res_no_wd = await bridge.bootstrap_runtime_scripts(
+    # 2) Loopback callback URL or placeholder secret -> STILL spawns watchdog_daemon.py --spawn --restart
+    #    WITHOUT passing --backend-url or WATCHDOG_SHARED_SECRET
+    res_loopback = await bridge.bootstrap_runtime_scripts(
         access_token="ya29.tok",
         runtime_session_id="rt-boot-1",
         backend_callback_url="http://localhost:8000",
+        watchdog_secret="real-watchdog-secret-42",
+    )
+    assert res_loopback.status == "ok"
+    assert len(dispatched_codes) == 2
+    assert "'--spawn'" in dispatched_codes[1]
+    assert "'--restart'" in dispatched_codes[1]
+    assert "--backend-url" not in dispatched_codes[1]
+    assert "WATCHDOG_SHARED_SECRET" not in dispatched_codes[1]
+
+    res_no_wd = await bridge.bootstrap_runtime_scripts(
+        access_token="ya29.tok",
+        runtime_session_id="rt-boot-1",
+        backend_callback_url="https://backend.example.com",
         watchdog_secret="replace-with-watchdog-shared-secret",
     )
     assert res_no_wd.status == "ok"
-    assert len(dispatched_codes) == 2
-    assert "'--spawn'" not in dispatched_codes[1]
-    assert "download_model.py" in dispatched_codes[1]
+    assert len(dispatched_codes) == 3
+    assert "'--spawn'" in dispatched_codes[2]
+    assert "'--restart'" in dispatched_codes[2]
+    assert "--backend-url" not in dispatched_codes[2]
+    assert "WATCHDOG_SHARED_SECRET" not in dispatched_codes[2]
+    assert "download_model.py" in dispatched_codes[2]
 
 
 def test_runtime_specs_endpoint_and_explicit_gpu_shape_selection() -> None:
@@ -1092,6 +1112,258 @@ async def test_drive_pagination_size_cap_and_scoped_watchdog_idle_monitor() -> N
     await check_idle_sessions_once(app)
     assert s1.runtime_state == "auto_closed"
     assert s1.runtime_session_id is None
+    assert s1.gpu is None
     assert fut.cancelled() is True
     assert s2.runtime_state == "running"
     assert ("delete_runtime", "Bearer tok-a") in mcp_ops
+
+
+@pytest.mark.asyncio
+async def test_drive_streaming_413_failed_token_dedup_and_runtime_lifecycle_fixes() -> None:
+    import asyncio
+    import time
+
+    from fastapi import HTTPException
+    from app.main import check_idle_sessions_once
+    from app.services.drive_service import MAX_NOTEBOOK_BYTES, ensure_valid_access_token
+
+    # 1) Drive streaming ?alt=media aborts with 413 when streamed bytes exceed MAX_NOTEBOOK_BYTES (even without size in metadata)
+    def huge_stream_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/drive/v3/files/nb_stream_big":
+            if request.url.params.get("alt") == "media":
+                return httpx.Response(200, content=b"x" * (MAX_NOTEBOOK_BYTES + 1024))
+            return httpx.Response(200, json={"id": "nb_stream_big", "name": "big.ipynb"})
+        return httpx.Response(404)
+
+    drive_svc = DriveService(http_client=httpx.AsyncClient(transport=httpx.MockTransport(huge_stream_handler)))
+    with pytest.raises(HTTPException) as exc_413:
+        await drive_svc.get_notebook_content("tok", "nb_stream_big")
+    assert exc_413.value.status_code == 413
+
+    # 2) Concurrent 401 waiters passing failed_token do NOT double-refresh
+    settings = Settings(
+        auth_proxy_url="https://auth.colab-agent.workers.dev",
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        watchdog_shared_secret="wd-secret-lifecycle",
+        llama_server_base_url="http://127.0.0.1:19997",
+    )
+    store = SessionStore(secret_key=settings.session_secret_key)
+    sess = store.create_session(
+        user=UserProfile(id="u-dedup", email="d@example.com", name="Dedup"),
+        access_token="tok-stale",
+        refresh_token="ref-1",
+        expires_in=3600,
+    )
+    refresh_calls = {"n": 0}
+
+    def refresh_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://auth.colab-agent.workers.dev/auth/refresh":
+            refresh_calls["n"] += 1
+            return httpx.Response(200, json={"access_token": f"tok-fresh-{refresh_calls['n']}", "expires_in": 3600})
+        return httpx.Response(404)
+
+    refresh_client = httpx.AsyncClient(transport=httpx.MockTransport(refresh_handler))
+    t1, t2 = await asyncio.gather(
+        ensure_valid_access_token(sess, settings, store, refresh_client, failed_token="tok-stale"),
+        ensure_valid_access_token(sess, settings, store, refresh_client, failed_token="tok-stale"),
+    )
+    assert refresh_calls["n"] == 1
+    assert t1 == "tok-fresh-1" and t2 == "tok-fresh-1"
+
+    # 3) GET /runtime/status remote llama health fallback + start_runtime stops prior runtime + idle-signal clears gpu
+    stopped_runtimes: list[str] = []
+
+    def mcp_and_health_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://127.0.0.1:19997/health":
+            raise httpx.ConnectError("No local tunnel")
+        if str(request.url) == "https://colaboratory.googleapis.com/mcp":
+            body = json.loads(request.content.decode("utf-8"))
+            tool = body["params"]["name"]
+            args = body["params"]["arguments"]
+            if tool == "delete_runtime":
+                stopped_runtimes.append(args["name"])
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+            if tool == "list_runtimes":
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"runtimes": []}})
+            if tool == "list_runtime_specs":
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {"runtimeSpecs": [{"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"}}]},
+                    },
+                )
+            if tool == "create_runtime":
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"name": "runtimes/new-rt"}})
+            if tool == "create_session":
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"name": "runtimes/new-rt/sessions/s2"}})
+            if tool == "execute_code":
+                code = args.get("code", "")
+                if "nvidia-smi" in code:
+                    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "Tesla T4, 15360, 14900\n"}})
+                if "/health" in code:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": {"stdout": "{noisy line}\n" + json.dumps({"status": 200, "body": '{"status":"ok"}'})},
+                        },
+                    )
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "ok"}})
+        return httpx.Response(404)
+
+    bridge = ColabBridge(settings=settings, http_client=httpx.AsyncClient(transport=httpx.MockTransport(mcp_and_health_handler)))
+    ws_manager = WebSocketManager()
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    app.dependency_overrides[get_ws_manager] = lambda: ws_manager
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", sess.session_id)
+
+    sess.runtime_session_id = "runtimes/old-rt/sessions/s1"
+    sess.runtime_state = "running"
+    sess.active_model_id = "qwen2.5-coder-7b-q4_k_m"
+    sess.gpu = parse_nvidia_smi_output("Tesla T4, 15360, 14900")
+
+    # GET /runtime/status falls back to remote llama health (and handles noisy non-JSON line)
+    status_resp = client.get("/runtime/status")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["llama_server_healthy"] is True
+
+    # start_runtime stops prior runtime before replacing it
+    start_resp = client.post("/runtime/start", json={})
+    assert start_resp.status_code == 200
+    assert "runtimes/old-rt" in stopped_runtimes
+    assert sess.runtime_session_id == "runtimes/new-rt/sessions/s2"
+
+    # idle-signal runtime_auto_closed clears session.gpu = None
+    close_resp = client.post(
+        "/runtime/idle-signal",
+        json={"event": "runtime_auto_closed", "idle_seconds": 1800, "remaining_seconds": 0, "session_id": sess.session_id},
+        headers={"X-Watchdog-Secret": "wd-secret-lifecycle"},
+    )
+    assert close_resp.status_code == 200
+    assert sess.gpu is None
+
+    # 4) Non-loopback host validation in check_remote_llama_health & relay_remote_llama_chat_completion
+    with pytest.raises(ValueError):
+        await bridge.check_remote_llama_health(access_token="tok", runtime_session_id="rt", host="169.254.169.254")
+    with pytest.raises(ValueError):
+        await bridge.relay_remote_llama_chat_completion(access_token="tok", runtime_session_id="rt", payload={}, host="evil.com")
+
+    # 5) Expired runtime session pruned from SessionStore stops its Colab runtime in check_idle_sessions_once
+    exp_store = SessionStore(ttl_seconds=1, secret_key=settings.session_secret_key)
+    exp_sess = exp_store.create_session(
+        user=UserProfile(id="u-exp-rt", email="ert@example.com", name="ExpRT"),
+        access_token="tok-exp-rt",
+    )
+    exp_sess.runtime_session_id = "runtimes/pruned-rt/sessions/s9"
+    exp_sess.runtime_state = "running"
+    exp_sess.updated_at = time.time() - 10
+    app.dependency_overrides[get_session_store] = lambda: exp_store
+    stopped_runtimes.clear()
+    await check_idle_sessions_once(app)
+    assert "runtimes/pruned-rt" in stopped_runtimes
+
+    # 6) bootstrap_runtime_scripts passes _allow_cli_fallback=False when watchdog_secret is set
+    import app.services.colab_bridge as cb_mod
+    seen_fallback_flags: list[bool] = []
+    orig_exec = bridge.execute_code
+
+    async def spy_exec(**kwargs: object):
+        seen_fallback_flags.append(bool(kwargs.get("_allow_cli_fallback", True)))
+        return await orig_exec(**kwargs)
+
+    bridge.execute_code = spy_exec  # type: ignore[method-assign]
+    await bridge.bootstrap_runtime_scripts(
+        access_token="tok",
+        runtime_session_id="rt-1",
+        backend_callback_url="https://backend.example.com",
+        watchdog_secret="real-secret",
+    )
+    assert seen_fallback_flags == [False]
+    _ = cb_mod
+
+
+def test_start_and_stop_runtime_do_not_wedge_state_on_oauth_refresh_failure(monkeypatch) -> None:
+    import time
+    from fastapi import HTTPException
+    import app.routers.runtime as runtime_router
+
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+    )
+    store = SessionStore(secret_key=settings.session_secret_key)
+    ws_manager = WebSocketManager()
+    session = store.create_session(
+        user=UserProfile(id="u-oauth-fail", email="of@example.com", name="OAuth Fail"),
+        access_token="ya29.expired",
+        refresh_token="1//revoked-refresh-token",
+        expires_in=-60,
+    )
+    session.runtime_state = "disconnected"
+
+    def mcp_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://colaboratory.googleapis.com/mcp":
+            return httpx.Response(401, text="Token expired")
+        return httpx.Response(404)
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(mcp_handler)),
+    )
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    app.dependency_overrides[get_ws_manager] = lambda: ws_manager
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    async def raise_401(**kwargs):
+        raise HTTPException(status_code=401, detail="Revoked refresh token")
+
+    monkeypatch.setattr(runtime_router, "ensure_valid_access_token", raise_401)
+
+    # 1) start_runtime when OAuth refresh fails (401) -> state NOT stuck in 'starting'
+    start_fail = client.post("/runtime/start", json={"notebook_id": "nb_12345"})
+    assert start_fail.status_code == 401
+    assert session.runtime_state == "disconnected"
+    assert session.notebook_id is None
+
+    # 2) stop_runtime when OAuth refresh fails (401) AND remote stop fails -> STILL disconnects cleanly
+    session.runtime_session_id = "runtimes/rt-wedged/sessions/s1"
+    session.runtime_state = "running"
+    session.gpu = parse_nvidia_smi_output("Tesla T4, 15360, 14900")
+    session.active_model_id = "qwen2.5-coder-7b-q4_k_m"
+    session.token_expires_at = time.time() - 100
+
+    stop_ok = client.post("/runtime/stop")
+    assert stop_ok.status_code == 200
+    assert stop_ok.json()["state"] == "disconnected"
+    assert session.runtime_state == "disconnected"
+    assert session.runtime_session_id is None
+    assert session.gpu is None
+    assert session.active_model_id is None
+
+    # 3) stop_runtime & start_runtime when Auth Proxy is unreachable (502)
+    async def raise_502(**kwargs):
+        raise HTTPException(status_code=502, detail="Auth Proxy unreachable")
+
+    monkeypatch.setattr(runtime_router, "ensure_valid_access_token", raise_502)
+    start_502 = client.post("/runtime/start", json={})
+    assert start_502.status_code == 502
+    assert session.runtime_state == "disconnected"
+
+    session.runtime_session_id = "runtimes/rt-502/sessions/s1"
+    session.runtime_state = "running"
+    stop_502 = client.post("/runtime/stop")
+    assert stop_502.status_code == 200
+    assert session.runtime_state == "disconnected"
+    assert session.runtime_session_id is None

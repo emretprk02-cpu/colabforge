@@ -154,6 +154,9 @@ class SessionStore:
         self._sessions: dict[str, SessionData] = {}
         self._oauth_states: dict[str, OAuthStateRecord] = {}
         self._refresh_locks: dict[str, asyncio.Lock] = {}
+        self._lifecycle_locks: dict[str, asyncio.Lock] = {}
+        self._deploy_locks: dict[str, asyncio.Lock] = {}
+        self._expired_runtime_sessions: list[SessionData] = []
         self._lock = threading.RLock()
 
     def create_oauth_state(
@@ -230,7 +233,7 @@ class SessionStore:
             if session is None:
                 return None
             if self._is_session_expired(session, now):
-                self._remove_session_locked(session_id)
+                self._expire_session_locked(session_id, session)
                 return None
             return session
 
@@ -243,7 +246,7 @@ class SessionStore:
             if session is None:
                 return None
             if self._is_session_expired(session, now):
-                self._remove_session_locked(session_id)
+                self._expire_session_locked(session_id, session)
                 return None
             session.updated_at = now
             return session
@@ -255,7 +258,7 @@ class SessionStore:
             if session is None:
                 return None
             if self._is_session_expired(session, now):
-                self._remove_session_locked(session_id)
+                self._expire_session_locked(session_id, session)
                 return None
             session.updated_at = now
             return session
@@ -274,7 +277,7 @@ class SessionStore:
             if session is None:
                 return None
             if self._is_session_expired(session, now):
-                self._remove_session_locked(session_id)
+                self._expire_session_locked(session_id, session)
                 return None
             session.set_access_token(access_token)
             if refresh_token:
@@ -285,12 +288,55 @@ class SessionStore:
             return session
 
     def get_refresh_lock(self, session_id: str) -> asyncio.Lock:
+        now = time.time()
         with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return asyncio.Lock()
+            if self._is_session_expired(session, now):
+                self._expire_session_locked(session_id, session)
+                return asyncio.Lock()
             lock = self._refresh_locks.get(session_id)
             if lock is None:
                 lock = asyncio.Lock()
                 self._refresh_locks[session_id] = lock
             return lock
+
+    def get_lifecycle_lock(self, session_id: str) -> asyncio.Lock:
+        now = time.time()
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return asyncio.Lock()
+            if self._is_session_expired(session, now):
+                self._expire_session_locked(session_id, session)
+                return asyncio.Lock()
+            lock = self._lifecycle_locks.get(session_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._lifecycle_locks[session_id] = lock
+            return lock
+
+    def get_deploy_lock(self, session_id: str) -> asyncio.Lock:
+        now = time.time()
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return asyncio.Lock()
+            if self._is_session_expired(session, now):
+                self._expire_session_locked(session_id, session)
+                return asyncio.Lock()
+            lock = self._deploy_locks.get(session_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._deploy_locks[session_id] = lock
+            return lock
+
+    def drain_expired_runtime_sessions(self) -> list[SessionData]:
+        with self._lock:
+            drained = list(self._expired_runtime_sessions)
+            self._expired_runtime_sessions.clear()
+            return drained
 
     def delete_session(self, session_id: Optional[str]) -> bool:
         if not session_id:
@@ -309,6 +355,9 @@ class SessionStore:
             self._sessions.clear()
             self._oauth_states.clear()
             self._refresh_locks.clear()
+            self._lifecycle_locks.clear()
+            self._deploy_locks.clear()
+            self._expired_runtime_sessions.clear()
 
     def _is_session_expired(self, session: SessionData, now: float) -> bool:
         return (
@@ -316,18 +365,25 @@ class SessionStore:
             or (now - session.created_at) > self._absolute_ttl_seconds
         )
 
+    def _expire_session_locked(self, session_id: str, session: SessionData) -> None:
+        if session.runtime_session_id:
+            self._expired_runtime_sessions.append(session)
+        self._remove_session_locked(session_id)
+
     def _remove_session_locked(self, session_id: str) -> bool:
         self._refresh_locks.pop(session_id, None)
+        self._lifecycle_locks.pop(session_id, None)
+        self._deploy_locks.pop(session_id, None)
         return self._sessions.pop(session_id, None) is not None
 
     def _prune_sessions_locked(self, now: float) -> None:
         expired = [
-            sid
+            (sid, sess)
             for sid, sess in self._sessions.items()
             if self._is_session_expired(sess, now)
         ]
-        for sid in expired:
-            self._remove_session_locked(sid)
+        for sid, sess in expired:
+            self._expire_session_locked(sid, sess)
 
     def _prune_oauth_states_locked(self, now: float) -> None:
         expired = [

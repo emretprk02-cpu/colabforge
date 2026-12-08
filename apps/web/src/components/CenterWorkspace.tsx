@@ -592,6 +592,8 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
     </div>
   );
 
+  const showSplitTerminal = activeCenterTab !== "terminal" && splitTerminalOpen;
+
   return (
     <main className="flex h-full flex-col bg-[#0b0d10]">
       {/* Center Workspace Tab Header */}
@@ -687,10 +689,15 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
       {/* Main Content + Optional Docked Live Terminal */}
       <div className="min-h-0 flex-1">
         <PanelGroup direction="vertical" autoSaveId="colab-ide-center-split">
-          <Panel id="center-primary" order={1} defaultSize={70} minSize={30}>
+          <Panel
+            id="center-primary"
+            order={1}
+            defaultSize={showSplitTerminal ? 70 : 100}
+            minSize={30}
+          >
             {primaryView}
           </Panel>
-          {activeCenterTab !== "terminal" && splitTerminalOpen && (
+          {showSplitTerminal && (
             <>
               <PanelResizeHandle className="h-px bg-[#27272a]/80" />
               <Panel id="center-terminal" order={2} defaultSize={30} minSize={15}>

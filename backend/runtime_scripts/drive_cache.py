@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import shutil
 import sys
@@ -93,14 +94,14 @@ def validate_local_nvme_dest(dest_dir: str) -> Path:
     raw = dest_dir.strip()
     if not raw or "\x00" in raw:
         raise DriveCacheError("Destination directory cannot be empty.", code="invalid_dest")
-    normalized_posix = raw.replace("\\", "/")
+    normalized_posix = posixpath.normpath(raw.replace("\\", "/"))
     if normalized_posix == "/content/drive" or normalized_posix.startswith("/content/drive/"):
         raise DriveCacheError(
             "Destination directory must be on local Colab NVMe (/content/models), never under /content/drive.",
             code="invalid_dest",
         )
     resolved = Path(raw).expanduser().resolve()
-    resolved_posix = str(resolved).replace("\\", "/")
+    resolved_posix = posixpath.normpath(str(resolved).replace("\\", "/"))
     if resolved_posix == "/content/drive" or resolved_posix.startswith("/content/drive/"):
         raise DriveCacheError(
             "Resolved destination points into /content/drive; local NVMe path required.",
@@ -153,15 +154,41 @@ def _classify_http_error(exc: urllib.error.HTTPError) -> DriveCacheError:
     )
 
 
+def _parse_and_validate_port(parsed: urllib.parse.SplitResult) -> Optional[int]:
+    try:
+        return parsed.port
+    except ValueError:
+        return -1
+
+
 def is_trusted_drive_url(url: str) -> bool:
     parsed = urllib.parse.urlsplit(url.strip())
     if parsed.username is not None or parsed.password is not None:
         return False
+    port = _parse_and_validate_port(parsed)
+    if port == -1:
+        return False
     scheme = parsed.scheme.lower()
+    if scheme == "https" and port not in (None, 443):
+        return False
     hostname = (parsed.hostname or "").lower().rstrip(".")
     if not hostname:
         return False
     return (scheme, hostname) in TRUSTED_DRIVE_ORIGINS
+
+
+def is_trusted_drive_download_redirect_url(url: str) -> bool:
+    """Allow HTTPS *.googleusercontent.com CDN targets for GET media download redirects."""
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    port = _parse_and_validate_port(parsed)
+    if port not in (None, 443):
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    return hostname.endswith(".googleusercontent.com") and len(hostname) > len(".googleusercontent.com")
 
 
 def validate_drive_url(url: str, *, label: str = "Drive API URL") -> str:
@@ -175,9 +202,27 @@ def validate_drive_url(url: str, *, label: str = "Drive API URL") -> str:
 
 
 class _DriveAuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Strip Authorization and reject untrusted redirects on Google Drive requests."""
+    """Strip Authorization and validate redirect origins on Google Drive requests."""
 
-    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_307
+    def __init__(self, *, allow_media_redirects: bool = True) -> None:
+        super().__init__()
+        self._allow_media_redirects = allow_media_redirects
+
+    def http_error_308(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+    ) -> Any:
+        # Google Drive resumable upload PUT/Content-Range requests return HTTP 308 (Resume Incomplete);
+        # return None so urllib raises HTTPError(308) directly to the upload state machine.
+        method = req.get_method().upper() if hasattr(req, "get_method") else ""
+        has_content_range = req.has_header("Content-Range") if hasattr(req, "has_header") else False
+        if method == "PUT" or has_content_range:
+            return None
+        return self.http_error_307(req, fp, code, msg, headers)
 
     def redirect_request(
         self,
@@ -191,21 +236,33 @@ class _DriveAuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected is None:
             return None
-        if not is_trusted_drive_url(redirected.full_url):
-            for header_name in list(redirected.headers.keys()):
-                if header_name.lower() == "authorization":
-                    del redirected.headers[header_name]
-            for header_name in list(redirected.unredirected_hdrs.keys()):
-                if header_name.lower() == "authorization":
-                    del redirected.unredirected_hdrs[header_name]
-            raise urllib.error.URLError(
-                f"Blocked redirect from Google Drive API to untrusted URL: {redirected.full_url}"
-            )
-        return redirected
+        if is_trusted_drive_url(redirected.full_url):
+            return redirected
+
+        for header_name in list(redirected.headers.keys()):
+            if header_name.lower() == "authorization":
+                del redirected.headers[header_name]
+        for header_name in list(redirected.unredirected_hdrs.keys()):
+            if header_name.lower() == "authorization":
+                del redirected.unredirected_hdrs[header_name]
+
+        method = req.get_method().upper() if hasattr(req, "get_method") else ""
+        if (
+            self._allow_media_redirects
+            and method == "GET"
+            and is_trusted_drive_download_redirect_url(redirected.full_url)
+        ):
+            return redirected
+
+        raise urllib.error.URLError(
+            f"Blocked redirect from Google Drive API to untrusted URL: {redirected.full_url}"
+        )
 
 
-def _build_drive_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(_DriveAuthStrippingRedirectHandler())
+def _build_drive_opener(*, allow_media_redirects: bool = False) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        _DriveAuthStrippingRedirectHandler(allow_media_redirects=allow_media_redirects)
+    )
 
 
 def _drive_json_request(
@@ -390,7 +447,7 @@ def restore_model_from_drive(
         f"{base}/files/{urllib.parse.quote(entry.id, safe='')}?alt=media",
         label="Drive download URL",
     )
-    opener = _build_drive_opener()
+    opener = _build_drive_opener(allow_media_redirects=True)
     attempt = 0
     while True:
         attempt += 1
@@ -604,8 +661,12 @@ def store_model_to_drive(
                     status_code = getattr(resp, "status", 200)
                     raw_body = resp.read().decode("utf-8", errors="replace")
                     if status_code in (200, 201):
-                        parsed = json.loads(raw_body) if raw_body.strip() else {}
-                        uploaded_file_id = str(parsed.get("id", ""))
+                        try:
+                            parsed = json.loads(raw_body) if raw_body.strip() else {}
+                        except json.JSONDecodeError:
+                            parsed = {}
+                        if isinstance(parsed, dict) and parsed.get("id"):
+                            uploaded_file_id = str(parsed["id"])
                         offset = total_size
                         break
                     offset = end_byte + 1
@@ -613,7 +674,7 @@ def store_model_to_drive(
             except urllib.error.HTTPError as exc:
                 if exc.code == 308:
                     range_end = _parse_drive_range_end(exc.headers.get("Range"))
-                    new_offset = (range_end + 1) if range_end is not None else 0
+                    new_offset = min(total_size, range_end + 1) if range_end is not None else 0
                     if new_offset > offset:
                         offset = new_offset
                         retries = 0
@@ -649,10 +710,17 @@ def store_model_to_drive(
                     continue
                 raise DriveCacheError(f"Drive resumable upload failed: {exc}") from exc
 
+    if offset != total_size or not uploaded_file_id:
+        raise DriveCacheError(
+            f"Google Drive resumable upload did not complete cleanly "
+            f"(uploaded {offset}/{total_size} bytes, file_id={uploaded_file_id!r}).",
+            code="incomplete_upload",
+        )
+
     return {
         "stored": True,
         "skipped": False,
-        "file_id": uploaded_file_id or "",
+        "file_id": uploaded_file_id,
         "folder_id": folder_id,
         "size_bytes": total_size,
     }

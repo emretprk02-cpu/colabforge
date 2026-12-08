@@ -109,11 +109,21 @@ find_python_bin() {
   return 1
 }
 
+find_any_python_bin() {
+  local cand=""
+  for cand in python3.12 python3.11 python3.13 python3 python; do
+    if command -v "${cand}" >/dev/null 2>&1; then
+      if "${cand}" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 6) else 1)" >/dev/null 2>&1; then
+        command -v "${cand}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
 PYTHON_BIN="$(find_python_bin || true)"
-if [[ -z "${PYTHON_BIN}" ]]; then
-  echo "[colab-agent-ide] ERROR: Python 3.11+ is required." >&2
-  exit 1
-fi
+ENV_PYTHON_BIN="${PYTHON_BIN:-$(find_any_python_bin || true)}"
 
 check_node_version() {
   if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
@@ -133,7 +143,15 @@ PY
 }
 
 generate_secret() {
-  "${PYTHON_BIN}" -c "import secrets; print(secrets.token_urlsafe(36))"
+  if [[ -n "${ENV_PYTHON_BIN}" ]]; then
+    "${ENV_PYTHON_BIN}" -c "import secrets; print(secrets.token_urlsafe(36))"
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 36 | tr '+/' '-_' | tr -d '=\n'
+    printf '\n'
+  else
+    echo "[colab-agent-ide] ERROR: python3 or openssl is required to generate secrets." >&2
+    exit 1
+  fi
 }
 
 init_or_migrate_env() {
@@ -143,9 +161,11 @@ init_or_migrate_env() {
   local backend_example="$4"
   local session_secret="$5"
   local watchdog_secret="$6"
-  "${PYTHON_BIN}" - "$root_env" "$root_example" "$backend_env" "$backend_example" "$session_secret" "$watchdog_secret" <<'PY'
+  if [[ -n "${ENV_PYTHON_BIN}" ]]; then
+    "${ENV_PYTHON_BIN}" - "$root_env" "$root_example" "$backend_env" "$backend_example" "$session_secret" "$watchdog_secret" <<'PY'
 import os, pathlib, re, shutil, sys
 
+os.umask(0o077)
 root_env, root_example, backend_env, backend_example, s_key, w_key = sys.argv[1:7]
 default_proxy = "https://auth-proxy-steel.vercel.app"
 
@@ -189,6 +209,57 @@ for env_path in (backend_env, root_env):
         if updated != raw:
             pathlib.Path(env_path).write_text(updated, encoding="utf-8")
 PY
+  else
+    (
+      umask 077
+      migrate_env_awk() {
+        local src="$1"
+        local dst="$2"
+        local tmp="${dst}.tmp.$$"
+        awk -v s_key="${session_secret}" -v w_key="${watchdog_secret}" -v proxy="https://auth-proxy-steel.vercel.app" '
+          {
+            cr = ""
+            line = $0
+            if (substr(line, length(line), 1) == "\r") {
+              cr = "\r"
+              line = substr(line, 1, length(line) - 1)
+            }
+            if (line ~ /^SESSION_SECRET_KEY=(["\047]?)replace-with-/) {
+              print "SESSION_SECRET_KEY=" s_key cr
+            } else if (line ~ /^WATCHDOG_SHARED_SECRET=(["\047]?)replace-with-/) {
+              print "WATCHDOG_SHARED_SECRET=" w_key cr
+            } else if (line ~ /^AUTH_PROXY_URL=(["\047]?)https:\/\/auth\.colab-agent\.workers\.dev\/?(["\047]?)[ \t]*$/) {
+              print "AUTH_PROXY_URL=" proxy cr
+            } else {
+              print $0
+            }
+          }
+        ' "$src" > "$tmp"
+        if [[ -f "$dst" ]] && cmp -s "$tmp" "$dst"; then
+          rm -f "$tmp"
+        else
+          mv "$tmp" "$dst"
+        fi
+      }
+      if [[ ! -f "${backend_env}" ]]; then
+        if [[ -f "${root_env}" ]]; then
+          cp "${root_env}" "${backend_env}"
+        elif [[ -f "${backend_example}" ]]; then
+          migrate_env_awk "${backend_example}" "${backend_env}"
+        elif [[ -f "${root_example}" ]]; then
+          migrate_env_awk "${root_example}" "${backend_env}"
+        fi
+      fi
+      if [[ ! -f "${root_env}" && -f "${root_example}" ]]; then
+        migrate_env_awk "${root_example}" "${root_env}"
+      fi
+      for env_path in "${backend_env}" "${root_env}"; do
+        if [[ -f "${env_path}" ]]; then
+          migrate_env_awk "${env_path}" "${env_path}"
+        fi
+      done
+    )
+  fi
   [[ -f "${backend_env}" ]] && chmod 600 "${backend_env}" 2>/dev/null || true
   [[ -f "${root_env}" ]] && chmod 600 "${root_env}" 2>/dev/null || true
 }
@@ -257,6 +328,11 @@ if [[ "${USE_DOCKER}" -eq 1 ]]; then
   log_info "Starting Colab Agent IDE via Docker Compose..."
   cd "${ROOT_DIR}"
   exec docker compose up --build
+fi
+
+if [[ -z "${PYTHON_BIN}" ]]; then
+  echo "[colab-agent-ide] ERROR: Python 3.11+ is required." >&2
+  exit 1
 fi
 
 # Safely load environment variables from backend/.env and .env without overwriting caller env vars
@@ -340,9 +416,16 @@ FRONTEND_PID=""
 kill_pid_and_children() {
   local pid="$1"
   [[ -z "${pid}" ]] && return 0
-  if command -v pkill >/dev/null 2>&1; then
-    pkill -P "${pid}" 2>/dev/null || true
+  local child=""
+  local children=""
+  if command -v pgrep >/dev/null 2>&1; then
+    children="$(pgrep -P "${pid}" 2>/dev/null || true)"
+  elif command -v ps >/dev/null 2>&1; then
+    children="$(ps -eo pid=,ppid= 2>/dev/null | awk -v p="${pid}" '$2 == p { print $1 }' || true)"
   fi
+  for child in ${children}; do
+    kill_pid_and_children "${child}"
+  done
   if kill -0 "${pid}" 2>/dev/null; then
     kill "${pid}" 2>/dev/null || true
   fi
@@ -396,7 +479,11 @@ fi
 log_info "Starting Next.js frontend on http://127.0.0.1:${WEB_PORT} ..."
 (
   cd "${WEB_DIR}"
-  exec npm exec -- next dev -H 127.0.0.1 -p "${WEB_PORT}"
+  if [[ -x "${WEB_DIR}/node_modules/.bin/next" ]]; then
+    exec "${WEB_DIR}/node_modules/.bin/next" dev -H 127.0.0.1 -p "${WEB_PORT}"
+  else
+    exec npm exec -- next dev -H 127.0.0.1 -p "${WEB_PORT}"
+  fi
 ) &
 FRONTEND_PID=$!
 

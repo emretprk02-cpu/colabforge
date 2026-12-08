@@ -40,6 +40,7 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
   const reconnectAttemptRef = useRef<number>(0);
   const manualCloseRef = useRef<boolean>(false);
   const authRetryAttemptedRef = useRef<boolean>(false);
+  const connGenRef = useRef<number>(0);
 
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -110,21 +111,16 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
 
     const url = getWsAgentUrl();
     manualCloseRef.current = false;
+    connGenRef.current += 1;
+    const connGen = connGenRef.current;
     useIdeStore.getState().setWsStatus("connecting");
 
-    const failAuthAndRedirect = (reason: string) => {
+    const failAuthAndRedirect = () => {
       manualCloseRef.current = true;
+      connGenRef.current += 1;
       clearReconnectTimer();
       const store = useIdeStore.getState();
       store.finalizeInterruptedStream();
-      store.handleWsError({
-        type: "error",
-        code: "WS_UNAUTHORIZED",
-        message:
-          reason ||
-          "WebSocket oturum yetkisi reddedildi. Lütfen yeniden giriş yapın.",
-        recoverable: false,
-      });
       store.resetSessionState();
       router.replace("/login");
     };
@@ -158,8 +154,12 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
         if (wsRef.current !== socket) return;
         wsRef.current = null;
         const store = useIdeStore.getState();
-        store.setWsStatus("disconnected");
         store.finalizeInterruptedStream();
+
+        if (manualCloseRef.current) {
+          store.setWsStatus("disconnected");
+          return;
+        }
 
         // Do not aggressively reconnect if closed explicitly or unauthorized (1008/4401/4001)
         const isAuthClose =
@@ -168,30 +168,47 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
           closeEvent.code === 4001;
 
         if (isAuthClose) {
-          if (!authRetryAttemptedRef.current && !manualCloseRef.current) {
+          if (!authRetryAttemptedRef.current) {
             authRetryAttemptedRef.current = true;
+            store.setWsStatus("connecting");
             void refreshAuthToken()
               .then((res) => {
-                if (manualCloseRef.current) return;
+                if (manualCloseRef.current || connGen !== connGenRef.current) {
+                  return;
+                }
                 if (res.ok) {
                   connect();
                 } else {
-                  failAuthAndRedirect(closeEvent.reason);
+                  failAuthAndRedirect();
                 }
               })
               .catch(() => {
-                if (manualCloseRef.current) return;
-                failAuthAndRedirect(closeEvent.reason);
+                if (manualCloseRef.current || connGen !== connGenRef.current) {
+                  return;
+                }
+                failAuthAndRedirect();
               });
             return;
           }
-          failAuthAndRedirect(closeEvent.reason);
+          store.setWsStatus("disconnected");
+          failAuthAndRedirect();
           return;
         }
 
-        if (manualCloseRef.current) {
+        if (closeEvent.code === 4403 || closeEvent.code === 4000) {
+          store.setWsStatus("error");
+          store.handleWsError({
+            type: "error",
+            code: `WS_${closeEvent.code}`,
+            message:
+              closeEvent.reason ||
+              `WebSocket bağlantısı kalıcı olarak reddedildi (${closeEvent.code}).`,
+            recoverable: false,
+          });
           return;
         }
+
+        store.setWsStatus("disconnected");
 
         const delay = Math.min(
           1000 * Math.pow(2, reconnectAttemptRef.current),
@@ -212,6 +229,7 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
   useEffect(() => {
     if (!enabled) {
       manualCloseRef.current = true;
+      connGenRef.current += 1;
       clearReconnectTimer();
       const prev = wsRef.current;
       wsRef.current = null;
@@ -224,6 +242,7 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
 
     return () => {
       manualCloseRef.current = true;
+      connGenRef.current += 1;
       clearReconnectTimer();
       const socket = wsRef.current;
       wsRef.current = null;
@@ -309,6 +328,7 @@ export function useAgentSocket(enabled: boolean): AgentSocketControls {
 
   const reconnect = useCallback(() => {
     manualCloseRef.current = true;
+    connGenRef.current += 1;
     clearReconnectTimer();
     const prev = wsRef.current;
     wsRef.current = null;

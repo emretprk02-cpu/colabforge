@@ -178,15 +178,19 @@ function Find-ValidPythonExe {
 function Test-ValidNodeDirectory([string]$DirPath) {
     if ([string]::IsNullOrWhiteSpace($DirPath)) { return $false }
     $npmPath = Join-Path $DirPath "npm.cmd"
+    $npxPath = Join-Path $DirPath "npx.cmd"
     $nodePath = Join-Path $DirPath "node.exe"
     if (-not (Test-Path -LiteralPath $npmPath -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $npxPath -PathType Leaf)) { return $false }
     if (-not (Test-Path -LiteralPath $nodePath -PathType Leaf)) { return $false }
 
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $verRaw = (& $nodePath -v 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($verRaw)) {
+        $verLines = @(& $nodePath -v 2>$null)
+        $exitCode = $LASTEXITCODE
+        $verRaw = if ($verLines.Count -gt 0) { [string]$verLines[0] } else { "" }
+        if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($verRaw)) {
             return $false
         }
         if ($verRaw.Trim() -cmatch '^v(\d+)\.(\d+)\.(\d+)') {
@@ -210,8 +214,17 @@ function Find-ValidNpmCmd {
             $candidates.Add($cmd.Source)
         }
     }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $candidates.Add((Join-Path $env:USERPROFILE ".local\nodejs\npm.cmd"))
+    }
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         $candidates.Add((Join-Path $env:LOCALAPPDATA "Programs\nodejs\npm.cmd"))
+        $progRoot = Join-Path $env:LOCALAPPDATA "Programs"
+        if (Test-Path -LiteralPath $progRoot) {
+            foreach ($nd in @(Get-ChildItem -LiteralPath $progRoot -Directory -Filter "nodejs*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+                $candidates.Add((Join-Path $nd.FullName "npm.cmd"))
+            }
+        }
     }
     $candidates.Add("C:\Program Files\nodejs\npm.cmd")
 
@@ -219,8 +232,8 @@ function Find-ValidNpmCmd {
         if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
             $dir = Split-Path -Parent $cand
             if (Test-ValidNodeDirectory -DirPath $dir) {
-                $pathEntries = $env:PATH -split ';'
-                if ($pathEntries -notcontains $dir) {
+                $pathEntries = @($env:PATH -split ';')
+                if ($pathEntries.Count -eq 0 -or $pathEntries[0] -ine $dir) {
                     $env:PATH = "$dir;$env:PATH"
                     Write-Info "Detected Node.js at $dir and prepended to PATH."
                 }

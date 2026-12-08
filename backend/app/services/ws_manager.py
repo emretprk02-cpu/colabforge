@@ -12,14 +12,19 @@ from app.schemas.ws import ToolApprovalResponseEvent
 logger = logging.getLogger(__name__)
 
 
+class ApprovalCancelledError(RuntimeError):
+    """Raised when a pending tool-approval future is cancelled while its owning turn task is still active."""
+
+
 class WebSocketManager:
-    """Tracks active authenticated WebSocket connections and session-scoped approval futures."""
+    """Tracks active authenticated WebSocket connections and session/connection-scoped approval futures."""
 
     def __init__(self) -> None:
         self._connections: dict[str, set[WebSocket]] = {}
         self._pending_approvals: dict[
             tuple[str, str], asyncio.Future[ToolApprovalResponseEvent]
         ] = {}
+        self._approval_connections: dict[tuple[str, str], Optional[str]] = {}
         self._active_turns: dict[str, asyncio.Task[None]] = {}
         self._lock = asyncio.Lock()
 
@@ -75,10 +80,14 @@ class WebSocketManager:
         self,
         session_id: str,
         request_id: str,
+        *,
+        connection_id: Optional[str] = None,
     ) -> asyncio.Future[ToolApprovalResponseEvent]:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ToolApprovalResponseEvent] = loop.create_future()
-        self._pending_approvals[(session_id, request_id)] = future
+        key = (session_id, request_id)
+        self._pending_approvals[key] = future
+        self._approval_connections[key] = connection_id
         return future
 
     def resolve_approval(
@@ -88,15 +97,34 @@ class WebSocketManager:
     ) -> bool:
         key = (session_id, response.request_id)
         future = self._pending_approvals.pop(key, None)
+        self._approval_connections.pop(key, None)
         if future is None or future.done():
             return False
         future.set_result(response)
         return True
 
     def cancel_approval(self, session_id: str, request_id: str) -> None:
-        future = self._pending_approvals.pop((session_id, request_id), None)
+        key = (session_id, request_id)
+        future = self._pending_approvals.pop(key, None)
+        self._approval_connections.pop(key, None)
         if future is not None and not future.done():
             future.cancel()
+
+    def cancel_connection_approvals(self, session_id: str, connection_id: str) -> int:
+        """Cancel and remove pending tool-approval futures owned by `connection_id`."""
+        cancelled = 0
+        keys = [
+            key
+            for key in self._pending_approvals
+            if key[0] == session_id and self._approval_connections.get(key) == connection_id
+        ]
+        for key in keys:
+            future = self._pending_approvals.pop(key, None)
+            self._approval_connections.pop(key, None)
+            if future is not None and not future.done():
+                future.cancel()
+                cancelled += 1
+        return cancelled
 
     def cancel_session_approvals(self, session_id: str) -> int:
         """Cancel and remove all pending tool-approval futures for `session_id`."""
@@ -104,10 +132,20 @@ class WebSocketManager:
         keys = [key for key in self._pending_approvals if key[0] == session_id]
         for key in keys:
             future = self._pending_approvals.pop(key, None)
+            self._approval_connections.pop(key, None)
             if future is not None and not future.done():
                 future.cancel()
                 cancelled += 1
         return cancelled
+
+    async def cancel_session_turn(self, session_id: str) -> bool:
+        """Cancel and remove the active agent turn task for `session_id`, if any."""
+        async with self._lock:
+            turn_task = self._active_turns.pop(session_id, None)
+        if turn_task is not None and not turn_task.done():
+            turn_task.cancel()
+            return True
+        return False
 
     async def close_session_connections(
         self,

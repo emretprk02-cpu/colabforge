@@ -196,7 +196,7 @@ def _build_auth_headers(
 
 
 def _validate_safe_https_url(url: str) -> None:
-    """Block HTTP downgrades, userinfo, and private/loopback/link-local redirect targets."""
+    """Block HTTP downgrades, userinfo, invalid ports, DNS failures, and non-global IPs."""
     parsed = urllib.parse.urlsplit(url.strip())
     if parsed.scheme.lower() != "https":
         raise urllib.error.URLError(
@@ -204,6 +204,13 @@ def _validate_safe_https_url(url: str) -> None:
         )
     if parsed.username is not None or parsed.password is not None:
         raise urllib.error.URLError("Refusing URL containing userinfo credentials.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise urllib.error.URLError(f"Invalid port in URL {url!r}: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise urllib.error.URLError(f"Out-of-range port {port} in URL {url!r}.")
+
     hostname = (parsed.hostname or "").lower().rstrip(".")
     if (
         not hostname
@@ -220,20 +227,25 @@ def _validate_safe_https_url(url: str) -> None:
 
     if addr is not None:
         if (
-            addr.is_private
+            not addr.is_global
+            or addr.is_private
             or addr.is_loopback
             or addr.is_link_local
             or addr.is_reserved
             or addr.is_multicast
             or addr.is_unspecified
         ):
-            raise urllib.error.URLError(f"Refusing private/loopback/link-local IP: {hostname}")
+            raise urllib.error.URLError(f"Refusing non-global/private/loopback IP: {hostname}")
         return
 
     try:
-        infos = socket.getaddrinfo(hostname, parsed.port or 443, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return
+        infos = socket.getaddrinfo(hostname, port or 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise urllib.error.URLError(
+            f"DNS resolution failed for target '{hostname}': {exc}"
+        ) from exc
+    if not infos:
+        raise urllib.error.URLError(f"DNS resolution returned no addresses for '{hostname}'.")
     for _family, _type, _proto, _canon, sockaddr in infos:
         ip_str = sockaddr[0].split("%", 1)[0]
         try:
@@ -241,7 +253,8 @@ def _validate_safe_https_url(url: str) -> None:
         except ValueError:
             continue
         if (
-            resolved_ip.is_private
+            not resolved_ip.is_global
+            or resolved_ip.is_private
             or resolved_ip.is_loopback
             or resolved_ip.is_link_local
             or resolved_ip.is_reserved
@@ -249,7 +262,7 @@ def _validate_safe_https_url(url: str) -> None:
             or resolved_ip.is_unspecified
         ):
             raise urllib.error.URLError(
-                f"Refusing redirect target '{hostname}' resolving to private/loopback IP {ip_str}"
+                f"Refusing target '{hostname}' resolving to non-global/private IP {ip_str}"
             )
 
 
@@ -310,6 +323,7 @@ def probe_remote_metadata(
     timeout: int = HTTP_TIMEOUT_SECONDS,
 ) -> RemoteFileMetadata:
     """Fetch remote Content-Length and LFS SHA-256 ETag from Hugging Face Hub."""
+    _validate_safe_https_url(url)
     opener, redirect_handler = _build_http_opener()
     headers = _build_auth_headers(url, hf_token)
     req = urllib.request.Request(url, headers=headers, method="HEAD")
@@ -512,11 +526,14 @@ def _download_via_http_stream(
 
     opener, _ = _build_http_opener()
     canonical_resolve_url = resolve_url or url
+    _validate_safe_https_url(url)
+    _validate_safe_https_url(canonical_resolve_url)
     last_error: Exception | None = None
 
     for attempt in range(1, MAX_HTTP_RETRIES + 1):
         # Always re-resolve via HF Hub on retries so expired signed CDN URLs are refreshed
         attempt_url = url if attempt == 1 else canonical_resolve_url
+        _validate_safe_https_url(attempt_url)
         scoped_token = hf_token if is_trusted_hf_host(attempt_url) else None
         resume_offset = part_path.stat().st_size if part_path.exists() else 0
 

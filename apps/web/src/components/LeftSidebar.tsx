@@ -552,6 +552,9 @@ export function LeftSidebar({
         onConfirm={(storageTarget, rememberForSession) => {
           const targetModel = pendingDeployModel;
           setPendingDeployModel(null);
+          if (!isRuntimeRunning) {
+            return;
+          }
           if (rememberForSession) {
             setRememberedStorageTarget(storageTarget);
           }

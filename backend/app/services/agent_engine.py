@@ -37,6 +37,7 @@ from app.services.sandbox import (
     evaluate_path_access,
 )
 from app.services.session_store import SessionData, SessionStore, get_session_store
+from app.services.ws_manager import ApprovalCancelledError
 
 logger = logging.getLogger(__name__)
 
@@ -284,6 +285,39 @@ class AgentEngine:
             http_client=self._http_client,
         )
 
+    async def _refresh_session_activity(
+        self,
+        session: SessionData,
+        last_remote_touch: float,
+        *,
+        context: str,
+    ) -> float:
+        now = time.time()
+        was_warning = session.warning_active or session.runtime_state == "warning_25m"
+        session.last_activity_ts = now
+        session.warning_active = False
+        if session.runtime_state == "warning_25m":
+            session.runtime_state = "running"
+
+        if session.runtime_session_id and (was_warning or (now - last_remote_touch) >= 60.0):
+            try:
+                token = await self._get_valid_access_token(session)
+                runtime_sid = session.runtime_session_id
+                if not runtime_sid:
+                    return 0.0 if was_warning else last_remote_touch
+                await self._colab_bridge.touch_activity_file(
+                    access_token=token,
+                    runtime_session_id=runtime_sid,
+                    timestamp=now,
+                    runtime_endpoint=session.runtime_endpoint,
+                )
+                return now
+            except Exception as touch_exc:
+                logger.debug("Non-fatal activity touch error %s: %s", context, touch_exc)
+                if was_warning:
+                    return 0.0
+        return last_remote_touch
+
     async def run_prompt(
         self,
         *,
@@ -304,28 +338,22 @@ class AgentEngine:
         last_full_text = ""
         last_turn_id = f"turn-{uuid.uuid4().hex[:12]}"
         current_turn = 1
-        last_remote_touch = time.time()
+        last_remote_touch = (
+            0.0
+            if (session.warning_active or session.runtime_state == "warning_25m")
+            else session.last_activity_ts
+        )
 
         try:
             for turn_count in range(1, max_turns + 1):
                 current_turn = turn_count
                 turn_id = f"turn-{uuid.uuid4().hex[:12]}"
                 last_turn_id = turn_id
-                now = time.time()
-                session.last_activity_ts = now
-
-                if session.runtime_session_id and (now - last_remote_touch) >= 60.0:
-                    try:
-                        token = await self._get_valid_access_token(session)
-                        await self._colab_bridge.touch_activity_file(
-                            access_token=token,
-                            runtime_session_id=session.runtime_session_id,
-                            timestamp=now,
-                            runtime_endpoint=session.runtime_endpoint,
-                        )
-                        last_remote_touch = now
-                    except Exception as touch_exc:
-                        logger.debug("Non-fatal activity touch error during run_prompt: %s", touch_exc)
+                last_remote_touch = await self._refresh_session_activity(
+                    session,
+                    last_remote_touch,
+                    context="during run_prompt",
+                )
 
                 try:
                     stream_result = await self._stream_llama_turn(
@@ -393,20 +421,11 @@ class AgentEngine:
                         emit=emit,
                         request_approval=request_approval,
                     )
-                    now_after_tool = time.time()
-                    session.last_activity_ts = now_after_tool
-                    if session.runtime_session_id and (now_after_tool - last_remote_touch) >= 60.0:
-                        try:
-                            token = await self._get_valid_access_token(session)
-                            await self._colab_bridge.touch_activity_file(
-                                access_token=token,
-                                runtime_session_id=session.runtime_session_id,
-                                timestamp=now_after_tool,
-                                runtime_endpoint=session.runtime_endpoint,
-                            )
-                            last_remote_touch = now_after_tool
-                        except Exception as touch_exc:
-                            logger.debug("Non-fatal activity touch error after tool call: %s", touch_exc)
+                    last_remote_touch = await self._refresh_session_activity(
+                        session,
+                        last_remote_touch,
+                        context="after tool call",
+                    )
 
                     messages.append(
                         {
@@ -439,8 +458,53 @@ class AgentEngine:
                         )
                     )
                     return
+        except ApprovalCancelledError as exc:
+            try:
+                await emit(
+                    WsErrorEvent(
+                        code="approval_cancelled",
+                        message=str(exc) or "Tool approval request was cancelled.",
+                        recoverable=True,
+                    )
+                )
+                await emit(
+                    AssistantMessageEvent(
+                        turn_id=last_turn_id,
+                        delta="",
+                        done=True,
+                        full_text=last_full_text,
+                        turn_count=current_turn,
+                        max_turns=max_turns,
+                    )
+                )
+            except Exception:
+                logger.debug("Failed to emit approval_cancelled event on disconnected socket.")
+            return
         except asyncio.CancelledError:
-            raise
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling() > 0:
+                raise
+            try:
+                await emit(
+                    WsErrorEvent(
+                        code="approval_cancelled",
+                        message="Tool approval request was cancelled.",
+                        recoverable=True,
+                    )
+                )
+                await emit(
+                    AssistantMessageEvent(
+                        turn_id=last_turn_id,
+                        delta="",
+                        done=True,
+                        full_text=last_full_text,
+                        turn_count=current_turn,
+                        max_turns=max_turns,
+                    )
+                )
+            except Exception:
+                logger.debug("Failed to emit cancellation event on disconnected socket.")
+            return
         except Exception as exc:
             logger.exception("Unexpected error during agent run_prompt")
             try:
@@ -503,15 +567,47 @@ class AgentEngine:
         parser = ThinkingStreamParser()
         assistant_chunks: list[str] = []
         tool_call_accumulators: dict[int, dict[str, Any]] = {}
+        unindexed_id_to_idx: dict[str, int] = {}
+        last_unindexed_idx: Optional[int] = None
+
+        def _next_tool_idx() -> int:
+            return (max(tool_call_accumulators) + 1) if tool_call_accumulators else 0
 
         def _accumulate_tool_calls(raw_tool_calls: Any) -> None:
+            nonlocal last_unindexed_idx
             if not isinstance(raw_tool_calls, list):
                 return
             for tc_delta in raw_tool_calls:
                 if not isinstance(tc_delta, dict):
                     continue
                 raw_idx = tc_delta.get("index")
-                idx = int(raw_idx) if isinstance(raw_idx, int) else 0
+                tc_id = tc_delta.get("id")
+                fn = tc_delta.get("function") or {}
+                fn_name = fn.get("name") if isinstance(fn, dict) else None
+
+                if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                    idx = raw_idx
+                elif isinstance(tc_id, str) and tc_id:
+                    if tc_id in unindexed_id_to_idx:
+                        idx = unindexed_id_to_idx[tc_id]
+                    else:
+                        idx = _next_tool_idx()
+                        unindexed_id_to_idx[tc_id] = idx
+                    last_unindexed_idx = idx
+                elif (
+                    last_unindexed_idx is not None
+                    and last_unindexed_idx in tool_call_accumulators
+                    and not (
+                        isinstance(fn_name, str)
+                        and fn_name
+                        and tool_call_accumulators[last_unindexed_idx]["function"]["name"]
+                    )
+                ):
+                    idx = last_unindexed_idx
+                else:
+                    idx = _next_tool_idx()
+                    last_unindexed_idx = idx
+
                 acc = tool_call_accumulators.setdefault(
                     idx,
                     {
@@ -522,9 +618,7 @@ class AgentEngine:
                 )
                 if tc_delta.get("id"):
                     acc["id"] = tc_delta["id"]
-                fn = tc_delta.get("function") or {}
                 if isinstance(fn, dict):
-                    fn_name = fn.get("name")
                     if isinstance(fn_name, str) and fn_name:
                         if not acc["function"]["name"]:
                             acc["function"]["name"] = fn_name
@@ -602,7 +696,7 @@ class AgentEngine:
                             )
 
                         _accumulate_tool_calls(delta.get("tool_calls"))
-        except httpx.ConnectError:
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError):
             if not session.runtime_session_id:
                 raise
             token = await self._get_valid_access_token(session)
@@ -763,7 +857,7 @@ class AgentEngine:
                 )
 
             return json.dumps({"ok": False, "error": f"Unknown tool: {fn_name}"})
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ApprovalCancelledError):
             raise
         except Exception as exc:
             logger.exception("Tool execution failed for %s", fn_name)
@@ -834,7 +928,13 @@ class AgentEngine:
                 requires_drive_protection=decision.requires_drive_protection,
                 risk_level=decision.risk_level,
             )
-            approval_resp = await request_approval(approval_req)
+            try:
+                approval_resp = await request_approval(approval_req)
+            except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                if current_task is not None and current_task.cancelling() > 0:
+                    raise
+                raise ApprovalCancelledError("Tool approval request was cancelled.") from None
             if not approval_resp.approved:
                 return json.dumps(
                     {
@@ -843,6 +943,10 @@ class AgentEngine:
                         "reason": approval_resp.reason or "User denied tool execution.",
                     }
                 )
+            if not session.runtime_session_id:
+                err_msg = "Active Colab GPU runtime session ended while waiting for tool approval."
+                await emit(WsErrorEvent(code="runtime_not_started", message=err_msg, recoverable=True))
+                return json.dumps({"ok": False, "error": err_msg})
 
         allowed_root = (
             DRIVE_ROOT
@@ -935,7 +1039,13 @@ class AgentEngine:
                 requires_drive_protection=risk.requires_drive_protection,
                 risk_level=risk.risk_level,
             )
-            approval_resp = await request_approval(approval_req)
+            try:
+                approval_resp = await request_approval(approval_req)
+            except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                if current_task is not None and current_task.cancelling() > 0:
+                    raise
+                raise ApprovalCancelledError("Tool approval request was cancelled.") from None
             if not approval_resp.approved:
                 return json.dumps(
                     {
@@ -944,6 +1054,10 @@ class AgentEngine:
                         "reason": approval_resp.reason or "User denied cell execution.",
                     }
                 )
+            if not session.runtime_session_id:
+                err_msg = "Active Colab GPU runtime session ended while waiting for tool approval."
+                await emit(WsErrorEvent(code="runtime_not_started", message=err_msg, recoverable=True))
+                return json.dumps({"ok": False, "error": err_msg})
             user_approved = True
 
         execution_id = f"exec-{uuid.uuid4().hex[:12]}"

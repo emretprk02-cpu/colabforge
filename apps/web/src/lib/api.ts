@@ -20,7 +20,6 @@ import {
 
 const DEFAULT_API_URL = "http://localhost:8000";
 const DEFAULT_WS_URL = "ws://localhost:8000/ws/agent";
-const DEFAULT_AUTH_PROXY_ORIGIN = "https://auth-proxy-steel.vercel.app";
 const REFRESH_COOLDOWN_MS = 2000;
 
 const NO_REFRESH_AUTH_PATHS = new Set<string>([
@@ -158,31 +157,14 @@ function ensureTokenRefreshed(): Promise<TokenRefreshResponse> {
   return refreshInFlightPromise;
 }
 
-function getAllowedHttpsAuthOrigins(): Set<string> {
-  const origins = new Set<string>([
-    "https://accounts.google.com",
-    DEFAULT_AUTH_PROXY_ORIGIN,
-  ]);
-  const configuredProxy = process.env.NEXT_PUBLIC_AUTH_PROXY_URL?.trim();
-  if (configuredProxy) {
-    try {
-      const parsed = new URL(configuredProxy);
-      if (parsed.protocol === "https:") {
-        origins.add(parsed.origin);
-      }
-    } catch {
-      // Ignore malformed optional override
-    }
-  }
-  try {
-    const apiParsed = new URL(getApiBaseUrl());
-    if (apiParsed.protocol === "https:") {
-      origins.add(apiParsed.origin);
-    }
-  } catch {
-    // Ignore
-  }
-  return origins;
+function hasAuthorityAtSign(rawUrl: string): boolean {
+  const schemeEnd = rawUrl.indexOf("://");
+  if (schemeEnd < 0) return false;
+  const afterScheme = rawUrl.slice(schemeEnd + 3);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const authority =
+    authorityEnd < 0 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  return authority.includes("@");
 }
 
 function validateAuthorizationUrl(rawUrl: string): string {
@@ -193,18 +175,15 @@ function validateAuthorizationUrl(rawUrl: string): string {
     throw new ApiError(400, "Geçersiz OAuth yönlendirme URL'si.");
   }
 
-  if (parsed.username || parsed.password) {
+  if (parsed.username || parsed.password || hasAuthorityAtSign(rawUrl)) {
     throw new ApiError(400, "Güvenli olmayan OAuth yönlendirme kimlik bilgisi.");
   }
 
+  if (!parsed.hostname) {
+    throw new ApiError(400, "Geçersiz OAuth yönlendirme URL'si.");
+  }
+
   if (parsed.protocol === "https:") {
-    const allowedOrigins = getAllowedHttpsAuthOrigins();
-    if (!allowedOrigins.has(parsed.origin)) {
-      throw new ApiError(
-        400,
-        `Güvenilmeyen OAuth yönlendirme kaynağı: ${parsed.origin}`
-      );
-    }
     return parsed.toString();
   }
 

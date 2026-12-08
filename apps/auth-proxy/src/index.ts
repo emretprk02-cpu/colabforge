@@ -12,6 +12,8 @@ import {
 } from "./redirect.js";
 import {
   type AuthKVStore,
+  type ExchangeCodeRecord,
+  type ProxyStateRecord,
   type StoreEnvConfig,
   detectStoreBackendKind,
   issueExchangeCodeToken,
@@ -35,30 +37,71 @@ export const REQUIRED_GOOGLE_SCOPES: readonly string[] = [
 const CLIENT_STATE_MAX_LEN = 256;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_REQUESTS = 60;
-const MAX_RATE_LIMIT_KEYS = 5_000;
+export const RATE_LIMIT_MAX_REQUESTS = 60;
+export const MAX_RATE_LIMIT_KEYS = 5_000;
 const rateLimitBuckets = new Map<string, number[]>();
 
 export function resetRateLimitCache(): void {
   rateLimitBuckets.clear();
 }
 
-function resolveRateLimitClientKey(request: Request): string {
-  const cfIp = request.headers.get("cf-connecting-ip")?.trim();
-  if (cfIp) return cfIp;
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  return forwarded || "unknown";
+function resolveForwardedIp(request: Request, headerName: string): string | undefined {
+  const val = request.headers.get(headerName)?.split(",")[0]?.trim();
+  return val || undefined;
 }
 
-function isRateLimited(request: Request, routeKey: string, nowMs: number): boolean {
-  const bucketKey = `${routeKey}:${resolveRateLimitClientKey(request)}`;
+function resolveRateLimitClientKey(request: Request, env: Env): string {
+  const hasVercelHeader = Boolean(
+    request.headers.get("x-vercel-forwarded-for")?.trim() ||
+      request.headers.get("x-vercel-id")?.trim()
+  );
+  const isCloudflareBinding = Boolean(env.AUTH_STORE);
+  const isVercel = Boolean(env.VERCEL) || (!isCloudflareBinding && hasVercelHeader);
+
+  if (isVercel) {
+    return (
+      resolveForwardedIp(request, "x-vercel-forwarded-for") ||
+      request.headers.get("x-real-ip")?.trim() ||
+      resolveForwardedIp(request, "x-forwarded-for") ||
+      "unknown"
+    );
+  }
+
+  const isCloudflare = isCloudflareBinding || Boolean(request.headers.get("cf-ray")?.trim());
+  if (isCloudflare) {
+    const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+    if (cfIp) return cfIp;
+  }
+
+  return (
+    request.headers.get("x-real-ip")?.trim() ||
+    resolveForwardedIp(request, "x-forwarded-for") ||
+    "unknown"
+  );
+}
+
+function isRateLimited(
+  request: Request,
+  env: Env,
+  routeKey: string,
+  nowMs: number
+): boolean {
+  const bucketKey = `${routeKey}:${resolveRateLimitClientKey(request, env)}`;
   const windowStart = nowMs - RATE_LIMIT_WINDOW_MS;
   const existing = rateLimitBuckets.get(bucketKey);
   const recent = existing
     ? existing.filter((ts) => ts > windowStart && ts <= nowMs)
     : [];
+
+  if (existing !== undefined) {
+    // Refresh Map insertion order so active entries act as LRU
+    rateLimitBuckets.delete(bucketKey);
+  } else if (rateLimitBuckets.size >= MAX_RATE_LIMIT_KEYS) {
+    const oldestKey = rateLimitBuckets.keys().next().value;
+    if (oldestKey !== undefined) {
+      rateLimitBuckets.delete(oldestKey);
+    }
+  }
 
   if (recent.length >= RATE_LIMIT_MAX_REQUESTS) {
     rateLimitBuckets.set(bucketKey, recent);
@@ -66,12 +109,6 @@ function isRateLimited(request: Request, routeKey: string, nowMs: number): boole
   }
 
   recent.push(nowMs);
-  if (!existing && rateLimitBuckets.size >= MAX_RATE_LIMIT_KEYS) {
-    const oldestKey = rateLimitBuckets.keys().next().value;
-    if (oldestKey !== undefined) {
-      rateLimitBuckets.delete(oldestKey);
-    }
-  }
   rateLimitBuckets.set(bucketKey, recent);
   return false;
 }
@@ -85,6 +122,7 @@ export interface Env extends StoreEnvConfig {
   GOOGLE_CLIENT_SECRET: string;
   PUBLIC_CALLBACK_URL?: string;
   ALLOWED_REDIRECT_URIS?: string;
+  VERCEL?: string;
 }
 
 export interface HandlerDeps {
@@ -175,6 +213,39 @@ function resolveProxyCallbackUrl(requestUrl: URL, env: Env): string {
   return `${requestUrl.origin}/auth/google/callback`;
 }
 
+function validateStatelessSecretConfig(env: Env): Response | null {
+  if (detectStoreBackendKind(env) !== "stateless_aes_gcm") {
+    return null;
+  }
+  const explicitKey = env.AUTH_PROXY_ENCRYPTION_KEY?.trim();
+  if (explicitKey) {
+    if (new TextEncoder().encode(explicitKey).length < 16) {
+      return errorResponse(
+        "server_misconfigured",
+        "AUTH_PROXY_ENCRYPTION_KEY must be at least 16 bytes for stateless AES-256-GCM.",
+        503
+      );
+    }
+    return null;
+  }
+  const clientSecret = env.GOOGLE_CLIENT_SECRET?.trim();
+  if (!clientSecret) {
+    return errorResponse(
+      "server_misconfigured",
+      "GOOGLE_CLIENT_SECRET (or AUTH_PROXY_ENCRYPTION_KEY) is required on the Auth Proxy.",
+      503
+    );
+  }
+  if (new TextEncoder().encode(clientSecret).length < 16) {
+    return errorResponse(
+      "server_misconfigured",
+      "GOOGLE_CLIENT_SECRET must be at least 16 bytes for stateless AES-256-GCM.",
+      503
+    );
+  }
+  return null;
+}
+
 async function handleLogin(
   requestUrl: URL,
   env: Env,
@@ -191,16 +262,9 @@ async function handleLogin(
     );
   }
 
-  if (
-    detectStoreBackendKind(env) === "stateless_aes_gcm" &&
-    !env.AUTH_PROXY_ENCRYPTION_KEY?.trim() &&
-    !env.GOOGLE_CLIENT_SECRET?.trim()
-  ) {
-    return errorResponse(
-      "server_misconfigured",
-      "GOOGLE_CLIENT_SECRET (or AUTH_PROXY_ENCRYPTION_KEY) is required on the Auth Proxy.",
-      503
-    );
+  const secretConfigErr = validateStatelessSecretConfig(env);
+  if (secretConfigErr) {
+    return secretConfigErr;
   }
 
   let validatedRedirectUri: string;
@@ -252,15 +316,24 @@ async function handleLogin(
     clientState = rawClientState;
   }
 
-  const proxyState = await issueProxyStateToken(
-    env,
-    {
-      redirect_uri: validatedRedirectUri,
-      code_challenge: codeChallenge,
-      client_state: clientState,
-    },
-    { fetchFn, nowMs, replayCache }
-  );
+  let proxyState: string;
+  try {
+    proxyState = await issueProxyStateToken(
+      env,
+      {
+        redirect_uri: validatedRedirectUri,
+        code_challenge: codeChallenge,
+        client_state: clientState,
+      },
+      { fetchFn, nowMs, replayCache }
+    );
+  } catch {
+    return errorResponse(
+      "auth_state_store_error",
+      "Failed to initialize authorization state.",
+      503
+    );
+  }
 
   const googleAuthUrl = new URL(GOOGLE_AUTH_URL);
   googleAuthUrl.searchParams.set("client_id", clientId);
@@ -329,12 +402,25 @@ async function handleGoogleCallback(
       503
     );
   }
+  const secretConfigErr = validateStatelessSecretConfig(env);
+  if (secretConfigErr) {
+    return secretConfigErr;
+  }
 
-  const storedState = await redeemProxyStateToken(env, proxyState, {
-    fetchFn,
-    nowMs,
-    replayCache,
-  });
+  let storedState: ProxyStateRecord | null;
+  try {
+    storedState = await redeemProxyStateToken(env, proxyState, {
+      fetchFn,
+      nowMs,
+      replayCache,
+    });
+  } catch {
+    return errorResponse(
+      "auth_state_store_error",
+      "Failed to verify authorization state.",
+      503
+    );
+  }
   if (!storedState) {
     return errorResponse(
       "invalid_state",
@@ -395,19 +481,28 @@ async function handleGoogleCallback(
     );
   }
 
-  const exchangeCode = await issueExchangeCodeToken(
-    env,
-    {
-      access_token: tokenData.access_token,
-      refresh_token: tokenData.refresh_token,
-      expires_in: typeof tokenData.expires_in === "number" ? tokenData.expires_in : 3600,
-      token_type: tokenData.token_type || "Bearer",
-      scope: tokenData.scope ?? "",
-      code_challenge: storedState.code_challenge,
-      redirect_uri: storedState.redirect_uri,
-    },
-    { fetchFn, nowMs, replayCache }
-  );
+  let exchangeCode: string;
+  try {
+    exchangeCode = await issueExchangeCodeToken(
+      env,
+      {
+        access_token: tokenData.access_token,
+        refresh_token: tokenData.refresh_token,
+        expires_in: typeof tokenData.expires_in === "number" ? tokenData.expires_in : 3600,
+        token_type: tokenData.token_type || "Bearer",
+        scope: tokenData.scope ?? "",
+        code_challenge: storedState.code_challenge,
+        redirect_uri: storedState.redirect_uri,
+      },
+      { fetchFn, nowMs, replayCache }
+    );
+  } catch {
+    return errorResponse(
+      "auth_state_store_error",
+      "Failed to issue authorization exchange code.",
+      503
+    );
+  }
 
   // Redirect back to allowlisted local/desktop callback with ONLY short-lived exchange_code
   const redirectTarget = buildCallbackRedirectUrl(
@@ -425,16 +520,9 @@ async function handleExchange(
   nowMs: number,
   replayCache?: Map<string, number>
 ): Promise<Response> {
-  if (
-    detectStoreBackendKind(env) === "stateless_aes_gcm" &&
-    !env.AUTH_PROXY_ENCRYPTION_KEY?.trim() &&
-    !env.GOOGLE_CLIENT_SECRET?.trim()
-  ) {
-    return errorResponse(
-      "server_misconfigured",
-      "GOOGLE_CLIENT_SECRET (or AUTH_PROXY_ENCRYPTION_KEY) is required on the Auth Proxy.",
-      503
-    );
+  const secretConfigErr = validateStatelessSecretConfig(env);
+  if (secretConfigErr) {
+    return secretConfigErr;
   }
 
   let payload: {
@@ -483,11 +571,20 @@ async function handleExchange(
   }
 
   // Consume single-use exchange_code immediately (enforces 60s TTL and prevents replay/brute-force)
-  const stored = await redeemExchangeCodeToken(env, exchangeCode, {
-    fetchFn,
-    nowMs,
-    replayCache,
-  });
+  let stored: ExchangeCodeRecord | null;
+  try {
+    stored = await redeemExchangeCodeToken(env, exchangeCode, {
+      fetchFn,
+      nowMs,
+      replayCache,
+    });
+  } catch {
+    return errorResponse(
+      "auth_state_store_error",
+      "Failed to redeem authorization exchange code.",
+      503
+    );
+  }
   if (!stored) {
     return errorResponse(
       "invalid_exchange_code",
@@ -504,7 +601,16 @@ async function handleExchange(
     );
   }
 
-  const computedChallenge = await computeS256CodeChallenge(codeVerifier);
+  let computedChallenge: string;
+  try {
+    computedChallenge = await computeS256CodeChallenge(codeVerifier);
+  } catch {
+    return errorResponse(
+      "crypto_error",
+      "Failed to verify PKCE code_verifier.",
+      500
+    );
+  }
   if (!timingSafeEqualStrings(computedChallenge, stored.code_challenge)) {
     return errorResponse(
       "pkce_verification_failed",
@@ -633,62 +739,82 @@ export async function handleRequest(
   env: Env,
   deps: HandlerDeps = {}
 ): Promise<Response> {
-  const fetchFn = deps.fetchFn ?? fetch;
-  const nowMs = (deps.now ?? Date.now)();
-  const replayCache = deps.replayCache;
-  const url = new URL(request.url);
-  const { pathname } = url;
-  const method = request.method.toUpperCase();
+  try {
+    const fetchFn = deps.fetchFn ?? fetch;
+    const nowMs = (deps.now ?? Date.now)();
+    const replayCache = deps.replayCache;
+    const url = new URL(request.url);
+    const { pathname } = url;
+    const method = request.method.toUpperCase();
 
-  if (pathname === "/health") {
-    if (method === "OPTIONS") return optionsResponse("GET, OPTIONS");
-    if (method !== "GET") return methodNotAllowedResponse("GET, OPTIONS", "/health");
-    return jsonResponse({ ok: true, service: "colab-agent-auth-proxy" }, 200);
-  }
-
-  if (pathname === "/auth/login") {
-    if (method === "OPTIONS") return optionsResponse("GET, OPTIONS");
-    if (method !== "GET") return methodNotAllowedResponse("GET, OPTIONS", "/auth/login");
-    if (isRateLimited(request, "/auth/login", nowMs)) {
-      return errorResponse(
-        "rate_limit_exceeded",
-        "Too many login requests. Please try again later.",
-        429,
-        { "Retry-After": "60" }
-      );
+    if (pathname === "/health") {
+      if (method === "OPTIONS") return optionsResponse("GET, OPTIONS");
+      if (method !== "GET") return methodNotAllowedResponse("GET, OPTIONS", "/health");
+      return jsonResponse({ ok: true, service: "colab-agent-auth-proxy" }, 200);
     }
-    return handleLogin(url, env, fetchFn, nowMs, replayCache);
-  }
 
-  if (pathname === "/auth/google/callback") {
-    if (method === "OPTIONS") return optionsResponse("GET, OPTIONS");
-    if (method !== "GET") {
-      return methodNotAllowedResponse("GET, OPTIONS", "/auth/google/callback");
+    if (pathname === "/auth/login") {
+      if (method === "OPTIONS") return optionsResponse("GET, OPTIONS");
+      if (method !== "GET") return methodNotAllowedResponse("GET, OPTIONS", "/auth/login");
+      if (isRateLimited(request, env, "/auth/login", nowMs)) {
+        return errorResponse(
+          "rate_limit_exceeded",
+          "Too many login requests. Please try again later.",
+          429,
+          { "Retry-After": "60" }
+        );
+      }
+      return await handleLogin(url, env, fetchFn, nowMs, replayCache);
     }
-    return handleGoogleCallback(url, env, fetchFn, nowMs, replayCache);
-  }
 
-  if (pathname === "/auth/exchange") {
-    if (method === "OPTIONS") return optionsResponse("POST, OPTIONS");
-    if (method !== "POST") return methodNotAllowedResponse("POST, OPTIONS", "/auth/exchange");
-    return handleExchange(request, env, fetchFn, nowMs, replayCache);
-  }
-
-  if (pathname === "/auth/refresh") {
-    if (method === "OPTIONS") return optionsResponse("POST, OPTIONS");
-    if (method !== "POST") return methodNotAllowedResponse("POST, OPTIONS", "/auth/refresh");
-    if (isRateLimited(request, "/auth/refresh", nowMs)) {
-      return errorResponse(
-        "rate_limit_exceeded",
-        "Too many refresh requests. Please try again later.",
-        429,
-        { "Retry-After": "60" }
-      );
+    if (pathname === "/auth/google/callback") {
+      if (method === "OPTIONS") return optionsResponse("GET, OPTIONS");
+      if (method !== "GET") {
+        return methodNotAllowedResponse("GET, OPTIONS", "/auth/google/callback");
+      }
+      if (isRateLimited(request, env, "/auth/google/callback", nowMs)) {
+        return errorResponse(
+          "rate_limit_exceeded",
+          "Too many callback requests. Please try again later.",
+          429,
+          { "Retry-After": "60" }
+        );
+      }
+      return await handleGoogleCallback(url, env, fetchFn, nowMs, replayCache);
     }
-    return handleRefresh(request, env, fetchFn);
-  }
 
-  return errorResponse("not_found", `Unknown endpoint: ${pathname}`, 404);
+    if (pathname === "/auth/exchange") {
+      if (method === "OPTIONS") return optionsResponse("POST, OPTIONS");
+      if (method !== "POST") return methodNotAllowedResponse("POST, OPTIONS", "/auth/exchange");
+      if (isRateLimited(request, env, "/auth/exchange", nowMs)) {
+        return errorResponse(
+          "rate_limit_exceeded",
+          "Too many token exchange requests. Please try again later.",
+          429,
+          { "Retry-After": "60" }
+        );
+      }
+      return await handleExchange(request, env, fetchFn, nowMs, replayCache);
+    }
+
+    if (pathname === "/auth/refresh") {
+      if (method === "OPTIONS") return optionsResponse("POST, OPTIONS");
+      if (method !== "POST") return methodNotAllowedResponse("POST, OPTIONS", "/auth/refresh");
+      if (isRateLimited(request, env, "/auth/refresh", nowMs)) {
+        return errorResponse(
+          "rate_limit_exceeded",
+          "Too many refresh requests. Please try again later.",
+          429,
+          { "Retry-After": "60" }
+        );
+      }
+      return await handleRefresh(request, env, fetchFn);
+    }
+
+    return errorResponse("not_found", `Unknown endpoint: ${pathname}`, 404);
+  } catch {
+    return errorResponse("internal_error", "Internal auth proxy error.", 500);
+  }
 }
 
 export default {

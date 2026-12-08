@@ -12,6 +12,7 @@ import { useIdeStore } from "@/store/ideStore";
 
 export function IdeShell() {
   const user = useIdeStore((s) => s.user);
+  const autoClosedNotice = useIdeStore((s) => s.autoClosedNotice);
   const { sendPrompt, sendApprovalResponse, sendWsHeartbeat, reconnect } =
     useAgentSocket(user !== null);
 
@@ -56,16 +57,10 @@ export function IdeShell() {
     user,
   ]);
 
-  // Smooth 1-second local countdown using wall-clock delta so background tab throttling never drifts
+  // Smooth 1-second local countdown using monotonic runtimeSyncedPerfMs in ideStore
   useEffect(() => {
-    let lastTickTs = Date.now();
     const syncElapsed = () => {
-      const now = Date.now();
-      const elapsedSeconds = Math.floor((now - lastTickTs) / 1000);
-      if (elapsedSeconds >= 1) {
-        lastTickTs += elapsedSeconds * 1000;
-        useIdeStore.getState().tickCountdown(elapsedSeconds);
-      }
+      useIdeStore.getState().tickCountdown();
     };
 
     const timer = setInterval(syncElapsed, 1000);
@@ -90,6 +85,12 @@ export function IdeShell() {
     }, 30000);
     return () => clearInterval(poller);
   }, [refreshRuntime, user]);
+
+  // Immediately re-lock GPU-gated models when 30m watchdog auto-closes runtime
+  useEffect(() => {
+    if (!user || !autoClosedNotice) return;
+    void refreshModels(undefined);
+  }, [autoClosedNotice, refreshModels, user]);
 
   const handleSendPrompt = (prompt: string): boolean => {
     const state = useIdeStore.getState();

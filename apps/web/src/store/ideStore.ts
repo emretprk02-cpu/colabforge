@@ -108,6 +108,7 @@ interface IdeState {
 
   // Runtime
   runtime: RuntimeStatusResponse | null;
+  runtimeSyncedPerfMs: number | null;
   runtimeSpecs: RuntimeSpecOption[];
   runtimeSpecsLoading: boolean;
   selectedAccelerator: string | null;
@@ -117,6 +118,9 @@ interface IdeState {
   extendingTime: boolean;
   idleWarning: IdleWarning25mEvent | null;
   autoClosedNotice: RuntimeAutoClosedEvent | null;
+
+  // Session generation (monotonically incremented on resetSessionState)
+  sessionGeneration: number;
 
   // Models
   modelsCatalog: CompatibleModelsResponse | null;
@@ -226,6 +230,10 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function nowPerfMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
 function finalizeInterruptedState(state: IdeState): Pick<
   IdeState,
   "messages" | "liveExecutions" | "pendingApprovals"
@@ -257,6 +265,31 @@ function finalizeInterruptedState(state: IdeState): Pick<
   return { messages, liveExecutions, pendingApprovals };
 }
 
+/**
+ * Mark earlier incomplete assistant turns done when a new turn_id arrives or
+ * when a terminal done=true event finishes the multi-turn agent run.
+ */
+function finalizePriorAssistantTurns(
+  messages: AgentChatMessage[],
+  activeTurnId: string | null,
+  finalizeAll = false
+): AgentChatMessage[] {
+  const hasIncompletePrior = messages.some(
+    (m) =>
+      m.role === "assistant" &&
+      (finalizeAll || m.turn_id !== activeTurnId) &&
+      (!m.done || m.is_thinking)
+  );
+  if (!hasIncompletePrior) return messages;
+  return messages.map((m) =>
+    m.role === "assistant" &&
+    (finalizeAll || m.turn_id !== activeTurnId) &&
+    (!m.done || m.is_thinking)
+      ? { ...m, done: true, is_thinking: false }
+      : m
+  );
+}
+
 export const useIdeStore = create<IdeState>((set) => ({
   user: null,
   authLoading: true,
@@ -271,6 +304,7 @@ export const useIdeStore = create<IdeState>((set) => ({
   activeCellId: null,
 
   runtime: null,
+  runtimeSyncedPerfMs: null,
   runtimeSpecs: [],
   runtimeSpecsLoading: false,
   selectedAccelerator: null,
@@ -280,6 +314,7 @@ export const useIdeStore = create<IdeState>((set) => ({
   extendingTime: false,
   idleWarning: null,
   autoClosedNotice: null,
+  sessionGeneration: 0,
 
   modelsCatalog: null,
   modelsLoading: false,
@@ -306,7 +341,12 @@ export const useIdeStore = create<IdeState>((set) => ({
   pendingApprovals: [],
   resolvedApprovals: {},
 
-  setUser: (user) => set({ user }),
+  setUser: (user) =>
+    set((state) => ({
+      user,
+      wsLastError:
+        state.user === null && user !== null ? null : state.wsLastError,
+    })),
   setAuthLoading: (authLoading) => set({ authLoading }),
   setAuthError: (authError) => set({ authError }),
 
@@ -328,8 +368,20 @@ export const useIdeStore = create<IdeState>((set) => ({
 
   setRuntime: (runtime) =>
     set((state) => {
-      const nextSelectedModel =
-        state.selectedModelId !== null
+      const isNextTerminalOrDetached =
+        !runtime ||
+        runtime.state === "auto_closed" ||
+        runtime.state === "disconnected" ||
+        runtime.state === "error" ||
+        runtime.gpu === null;
+      const wasActiveWithGpu =
+        state.runtime !== null &&
+        (state.runtime.gpu !== null ||
+          state.runtime.state === "running" ||
+          state.runtime.state === "warning_25m");
+      const nextSelectedModel = isNextTerminalOrDetached
+        ? runtime?.active_model_id ?? null
+        : state.selectedModelId !== null
           ? state.selectedModelId
           : runtime?.active_model_id ?? null;
       const shouldShowWarning =
@@ -355,8 +407,17 @@ export const useIdeStore = create<IdeState>((set) => ({
         : null;
 
       return {
+        ...(wasActiveWithGpu &&
+        (runtime?.state === "auto_closed" ||
+          runtime?.state === "disconnected")
+          ? finalizeInterruptedState(state)
+          : {}),
         runtime,
+        runtimeSyncedPerfMs: runtime ? nowPerfMs() : null,
         selectedModelId: nextSelectedModel,
+        ...(isNextTerminalOrDetached && wasActiveWithGpu
+          ? { deployMessage: null }
+          : {}),
         idleWarning: nextIdleWarning,
       };
     }),
@@ -368,22 +429,40 @@ export const useIdeStore = create<IdeState>((set) => ({
   setRuntimeError: (runtimeError) => set({ runtimeError }),
   setExtendingTime: (extendingTime) => set({ extendingTime }),
 
-  tickCountdown: (elapsedSeconds = 1) =>
+  tickCountdown: (elapsedSeconds) =>
     set((state) => {
-      const delta = Math.floor(elapsedSeconds);
-      if (delta <= 0 || !state.runtime) return state;
+      if (!state.runtime) return state;
       if (
         state.runtime.state !== "running" &&
         state.runtime.state !== "warning_25m"
       ) {
         return state;
       }
+
+      const nowPerf = nowPerfMs();
+      let delta: number;
+      let nextSyncedPerfMs: number;
+
+      if (typeof elapsedSeconds === "number") {
+        delta = Math.floor(elapsedSeconds);
+        if (delta <= 0) return state;
+        nextSyncedPerfMs = nowPerf;
+      } else {
+        if (state.runtimeSyncedPerfMs === null) {
+          return { runtimeSyncedPerfMs: nowPerf };
+        }
+        delta = Math.floor((nowPerf - state.runtimeSyncedPerfMs) / 1000);
+        if (delta <= 0) return state;
+        nextSyncedPerfMs = state.runtimeSyncedPerfMs + delta * 1000;
+      }
+
       const nextRemaining = Math.max(
         0,
         state.runtime.remaining_seconds - delta
       );
       const nextIdle = state.runtime.idle_seconds + delta;
       return {
+        runtimeSyncedPerfMs: nextSyncedPerfMs,
         runtime: {
           ...state.runtime,
           remaining_seconds: nextRemaining,
@@ -402,6 +481,7 @@ export const useIdeStore = create<IdeState>((set) => ({
   applyHeartbeatReset: (lastActivityTs, idleSeconds, remainingSeconds) =>
     set((state) => ({
       idleWarning: null,
+      runtimeSyncedPerfMs: state.runtime ? nowPerfMs() : null,
       runtime: state.runtime
         ? {
             ...state.runtime,
@@ -517,11 +597,15 @@ export const useIdeStore = create<IdeState>((set) => ({
 
   handleThinkingStart: (ev) =>
     set((state) => {
-      const idx = state.messages.findIndex(
+      const baseMessages = finalizePriorAssistantTurns(
+        state.messages,
+        ev.turn_id
+      );
+      const idx = baseMessages.findIndex(
         (m) => m.role === "assistant" && m.turn_id === ev.turn_id
       );
       if (idx >= 0) {
-        const updated = [...state.messages];
+        const updated = [...baseMessages];
         updated[idx] = {
           ...updated[idx],
           is_thinking: true,
@@ -532,7 +616,7 @@ export const useIdeStore = create<IdeState>((set) => ({
 
       return {
         messages: [
-          ...state.messages,
+          ...baseMessages,
           {
             id: makeId("msg_asst"),
             role: "assistant",
@@ -552,11 +636,15 @@ export const useIdeStore = create<IdeState>((set) => ({
 
   handleThinkingChunk: (ev) =>
     set((state) => {
-      const idx = state.messages.findIndex(
+      const baseMessages = finalizePriorAssistantTurns(
+        state.messages,
+        ev.turn_id
+      );
+      const idx = baseMessages.findIndex(
         (m) => m.role === "assistant" && m.turn_id === ev.turn_id
       );
       if (idx >= 0) {
-        const updated = [...state.messages];
+        const updated = [...baseMessages];
         updated[idx] = {
           ...updated[idx],
           thinking_text: updated[idx].thinking_text + ev.delta,
@@ -566,7 +654,7 @@ export const useIdeStore = create<IdeState>((set) => ({
       }
       return {
         messages: [
-          ...state.messages,
+          ...baseMessages,
           {
             id: makeId("msg_asst"),
             role: "assistant",
@@ -780,12 +868,17 @@ export const useIdeStore = create<IdeState>((set) => ({
 
   handleAssistantMessage: (ev) =>
     set((state) => {
-      const idx = state.messages.findIndex(
+      const baseMessages = finalizePriorAssistantTurns(
+        state.messages,
+        ev.turn_id,
+        ev.done
+      );
+      const idx = baseMessages.findIndex(
         (m) => m.role === "assistant" && m.turn_id === ev.turn_id
       );
 
       if (idx >= 0) {
-        const updated = [...state.messages];
+        const updated = [...baseMessages];
         const prev = updated[idx];
         const nextContent =
           ev.done && ev.full_text != null
@@ -805,7 +898,7 @@ export const useIdeStore = create<IdeState>((set) => ({
 
       return {
         messages: [
-          ...state.messages,
+          ...baseMessages,
           {
             id: makeId("msg_asst"),
             role: "assistant",
@@ -826,6 +919,7 @@ export const useIdeStore = create<IdeState>((set) => ({
   handleIdleWarning25m: (ev) =>
     set((state) => ({
       idleWarning: ev,
+      runtimeSyncedPerfMs: state.runtime ? nowPerfMs() : null,
       runtime: state.runtime
         ? {
             ...state.runtime,
@@ -852,11 +946,18 @@ export const useIdeStore = create<IdeState>((set) => ({
     set((state) => ({
       ...finalizeInterruptedState(state),
       idleWarning: null,
+      runtimeSyncedPerfMs: null,
+      selectedModelId: null,
+      deployMessage: null,
       autoClosedNotice: ev,
       runtime: state.runtime
         ? {
             ...state.runtime,
             state: "auto_closed",
+            session_id: null,
+            gpu: null,
+            system_ram_total_gb: null,
+            active_model_id: null,
             warning_active: false,
             idle_seconds: ev.idle_seconds,
             remaining_seconds: 0,
@@ -893,8 +994,32 @@ export const useIdeStore = create<IdeState>((set) => ({
             }
           : existingGpu ?? null;
 
-      const warningActive =
+      const isInactiveOrTerminal =
+        state.runtime?.state === "auto_closed" ||
+        state.runtime?.state === "disconnected" ||
+        state.runtime?.state === "stopping" ||
+        state.runtime?.state === "error";
+
+      const rawWarningActive =
         ev.remaining_seconds <= 300 && ev.idle_seconds >= 1500;
+
+      const nextRuntimeState = state.runtime
+        ? rawWarningActive && state.runtime.state === "running"
+          ? ("warning_25m" as const)
+          : !rawWarningActive && state.runtime.state === "warning_25m"
+            ? ("running" as const)
+            : state.runtime.state
+        : ev.gpu_name
+          ? rawWarningActive
+            ? ("warning_25m" as const)
+            : ("running" as const)
+          : ("disconnected" as const);
+
+      const warningActive =
+        !isInactiveOrTerminal &&
+        (nextRuntimeState === "running" || nextRuntimeState === "warning_25m") &&
+        rawWarningActive;
+
       const nextIdleWarning = warningActive
         ? state.idleWarning
           ? {
@@ -912,20 +1037,9 @@ export const useIdeStore = create<IdeState>((set) => ({
             }
         : null;
 
-      const nextRuntimeState = state.runtime
-        ? warningActive && state.runtime.state === "running"
-          ? ("warning_25m" as const)
-          : !warningActive && state.runtime.state === "warning_25m"
-            ? ("running" as const)
-            : state.runtime.state
-        : ev.gpu_name
-          ? warningActive
-            ? ("warning_25m" as const)
-            : ("running" as const)
-          : ("disconnected" as const);
-
       return {
         idleWarning: nextIdleWarning,
+        runtimeSyncedPerfMs: nowPerfMs(),
         runtime: state.runtime
           ? {
               ...state.runtime,
@@ -954,7 +1068,7 @@ export const useIdeStore = create<IdeState>((set) => ({
 
   handleWsError: (ev) =>
     set((state) => ({
-      ...finalizeInterruptedState(state),
+      ...(ev.recoverable ? {} : finalizeInterruptedState(state)),
       wsLastError: ev,
       terminalEntries: [
         ...state.terminalEntries.slice(-299),
@@ -972,7 +1086,8 @@ export const useIdeStore = create<IdeState>((set) => ({
     set((state) => finalizeInterruptedState(state)),
 
   resetSessionState: () =>
-    set({
+    set((state) => ({
+      sessionGeneration: state.sessionGeneration + 1,
       user: null,
       authLoading: false,
       authError: null,
@@ -984,6 +1099,7 @@ export const useIdeStore = create<IdeState>((set) => ({
       notebookContentError: null,
       activeCellId: null,
       runtime: null,
+      runtimeSyncedPerfMs: null,
       runtimeSpecs: [],
       runtimeSpecsLoading: false,
       selectedAccelerator: null,
@@ -1014,5 +1130,5 @@ export const useIdeStore = create<IdeState>((set) => ({
       messages: [],
       pendingApprovals: [],
       resolvedApprovals: {},
-    }),
+    })),
 }));

@@ -6,7 +6,6 @@ import hashlib
 import json
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -17,7 +16,9 @@ from app.config import Settings, get_settings
 from app.main import create_app
 from app.routers.auth import (
     OAUTH_STATE_COOKIE_NAME,
+    _extract_origin_from_header,
     _extract_request_hostname,
+    _parse_expires_in,
     get_oauth_http_client,
 )
 from app.schemas.auth import UserProfile
@@ -28,6 +29,23 @@ from app.services.session_store import (
     SessionStore,
     get_session_store,
 )
+from app.services.ws_manager import WebSocketManager, get_ws_manager
+
+
+class RecordingWebSocketManager(WebSocketManager):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed_sessions: list[str] = []
+
+    async def close_session_connections(
+        self,
+        session_id: str,
+        *,
+        code: int = 4401,
+        reason: str = "Session ended",
+    ) -> int:
+        self.closed_sessions.append(session_id)
+        return await super().close_session_connections(session_id, code=code, reason=reason)
 
 
 def _build_test_settings() -> Settings:
@@ -405,15 +423,26 @@ def test_auth_callback_hardening_old_session_cleanup_502_403_and_logout_ws_close
         return httpx.Response(404)
 
     async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ws_mgr = RecordingWebSocketManager()
     app = create_app(settings=settings)
     app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_session_store] = lambda: store
     app.dependency_overrides[get_oauth_http_client] = lambda: async_client
+    app.dependency_overrides[get_ws_manager] = lambda: ws_mgr
 
     client = TestClient(app)
 
-    # 1) Callback error clears stale OAuth state cookie
+    # 1) Callback error with mismatched/missing state MUST NOT clear OAuth state cookie
     state1 = client.get("/auth/login?mode=json").json()["state"]
+    mismatch_err_cb = client.get("/auth/callback?error=access_denied&state=wrong-state")
+    assert mismatch_err_cb.status_code == 400
+    assert f'{OAUTH_STATE_COOKIE_NAME}=""' not in mismatch_err_cb.headers.get("set-cookie", "")
+
+    no_state_err_cb = client.get("/auth/callback?error=access_denied")
+    assert no_state_err_cb.status_code == 400
+    assert f'{OAUTH_STATE_COOKIE_NAME}=""' not in no_state_err_cb.headers.get("set-cookie", "")
+
+    # Matching state clears OAuth state cookie
     err_cb = client.get(f"/auth/callback?error=access_denied&state={state1}")
     assert err_cb.status_code == 400
     assert f'{OAUTH_STATE_COOKIE_NAME}=""' in err_cb.headers.get("set-cookie", "")
@@ -437,10 +466,10 @@ def test_auth_callback_hardening_old_session_cleanup_502_403_and_logout_ws_close
     unverified_cb = client.get(f"/auth/callback?exchange_code=c&state={state4}")
     assert unverified_cb.status_code == 403
 
-    # 5) Re-login deletes pre-existing session (no orphaned session)
+    # 5) Re-login deletes pre-existing session and closes its WS connections
     mode["behavior"] = "ok"
     old_session = store.create_session(
-        user=UserProfile(id="old-u", email="old@example.com", name="Old"),
+        user=UserProfile(id="old-u", email="old@example.com", name="Old", verified_email=True),
         access_token="old-tok",
     )
     client.cookies.set(
@@ -452,15 +481,14 @@ def test_auth_callback_hardening_old_session_cleanup_502_403_and_logout_ws_close
     ok_cb = client.get(f"/auth/callback?exchange_code=c&state={state5}", follow_redirects=False)
     assert ok_cb.status_code == 302
     assert store.get_session(old_session.session_id) is None
+    assert old_session.session_id in ws_mgr.closed_sessions
     new_sid = ok_cb.cookies.get(settings.session_cookie_name)
     assert new_sid and new_sid != old_session.session_id
 
     # 6) Logout invokes ws_manager.close_session_connections(session_id)
-    fake_ws_mgr = SimpleNamespace(close_session_connections=AsyncMock(return_value=1))
-    with patch("app.routers.auth.get_ws_manager", return_value=fake_ws_mgr):
-        logout_resp = client.post("/auth/logout")
+    logout_resp = client.post("/auth/logout")
     assert logout_resp.status_code == 200
-    fake_ws_mgr.close_session_connections.assert_awaited_once_with(new_sid)
+    assert ws_mgr.closed_sessions == [old_session.session_id, new_sid]
 
 
 @pytest.mark.asyncio
@@ -558,3 +586,112 @@ def test_session_store_limits_absolute_ttl_and_refresh_lock_cleanup() -> None:
     sess3.created_at = time.time() - 10
     sess3.updated_at = time.time()
     assert store.get_and_touch_session(sess3.session_id) is None
+
+    # Detached ephemeral lock for deleted/unknown/expired sessions (never leaks memory)
+    ephemeral_unknown = store.get_refresh_lock("nonexistent-session-id")
+    assert isinstance(ephemeral_unknown, asyncio.Lock)
+    assert "nonexistent-session-id" not in store._refresh_locks
+    ephemeral_deleted = store.get_refresh_lock(sess2.session_id)
+    assert isinstance(ephemeral_deleted, asyncio.Lock)
+    assert sess2.session_id not in store._refresh_locks
+
+
+def test_auth_origin_parsing_payload_validation_and_email_verified_flag() -> None:
+    # UserProfile.verified_email defaults to False
+    default_user = UserProfile(id="u-def", email="def@example.com", name="Default")
+    assert default_user.verified_email is False
+
+    # _extract_origin_from_header handles malformed IPv6, invalid ports, and lowercases host
+    assert _extract_origin_from_header("http://[::1") == ""
+    assert _extract_origin_from_header("http://localhost:99999") == ""
+    assert _extract_origin_from_header("http://localhost:0") == ""
+    assert _extract_origin_from_header("HTTP://LOCALHOST:3000/login") == "http://localhost:3000"
+    assert _extract_origin_from_header("https://[::1]:3000") == "https://[::1]:3000"
+
+    # _parse_expires_in rejects bool and non-finite floats
+    assert _parse_expires_in(True) is None
+    assert _parse_expires_in(False) is None
+    assert _parse_expires_in(float("nan")) is None
+    assert _parse_expires_in(float("inf")) is None
+    assert _parse_expires_in(3600) == 3600
+
+    settings = _build_test_settings()
+    store = SessionStore(secret_key=settings.session_secret_key)
+    payload_case = {"kind": "email_verified_oidc"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://auth.colab-agent.workers.dev/auth/exchange":
+            if payload_case["kind"] == "bad_access_token":
+                return httpx.Response(200, json={"access_token": 123, "expires_in": True})
+            if payload_case["kind"] == "bad_refresh_token":
+                return httpx.Response(
+                    200,
+                    json={"access_token": "ya29.ok", "refresh_token": {"bad": 1}, "expires_in": True},
+                )
+            return httpx.Response(
+                200,
+                json={"access_token": "ya29.oidc", "refresh_token": "1//oidc", "expires_in": True},
+            )
+        if str(request.url) == "https://www.googleapis.com/oauth2/v2/userinfo":
+            if payload_case["kind"] == "bad_profile_types":
+                return httpx.Response(
+                    200,
+                    json={"id": 123, "email": ["bad"], "picture": 456, "email_verified": True},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "sub": "oidc-sub-1",
+                    "email": "oidc@example.com",
+                    "name": "OIDC User",
+                    "email_verified": True,
+                },
+            )
+        if str(request.url) == "https://auth.colab-agent.workers.dev/auth/refresh":
+            if payload_case["kind"] == "refresh_bad_types":
+                return httpx.Response(200, json={"access_token": ["bad"]})
+            return httpx.Response(200, json={"access_token": "ya29.refreshed", "expires_in": True})
+        return httpx.Response(404)
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_oauth_http_client] = lambda: async_client
+
+    client = TestClient(app)
+
+    # Malformed IPv6 Origin/Referer must NOT trigger HTTP 500
+    malformed_login = client.get(
+        "/auth/login?mode=json",
+        headers={"Origin": "http://[::1", "Referer": "http://[::1/bad"},
+    )
+    assert malformed_login.status_code == 200
+
+    # Non-string access_token / refresh_token / profile fields return 502 (never 500)
+    for bad_kind in ("bad_access_token", "bad_refresh_token", "bad_profile_types"):
+        payload_case["kind"] = bad_kind
+        st = client.get("/auth/login?mode=json").json()["state"]
+        resp = client.get(f"/auth/callback?exchange_code=c&state={st}")
+        assert resp.status_code == 502
+
+    # OIDC email_verified=True succeeds and bool expires_in is ignored safely
+    payload_case["kind"] = "email_verified_oidc"
+    st_ok = client.get("/auth/login?mode=json").json()["state"]
+    ok_cb = client.get(
+        f"/auth/callback?exchange_code=c&state={st_ok}",
+        follow_redirects=False,
+    )
+    assert ok_cb.status_code == 302
+    sid = ok_cb.cookies.get(settings.session_cookie_name)
+    assert sid
+    assert store.get_session(sid).token_expires_at is None  # type: ignore[union-attr]
+
+    # /auth/refresh rejects non-string access_token with 502, and falls back to 3600 on bool expires_in
+    payload_case["kind"] = "refresh_bad_types"
+    assert client.post("/auth/refresh").status_code == 502
+
+    payload_case["kind"] = "email_verified_oidc"
+    ok_refresh = client.post("/auth/refresh")
+    assert ok_refresh.status_code == 200
+    assert ok_refresh.json()["expires_in"] == 3600

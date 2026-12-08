@@ -417,3 +417,328 @@ def test_models_vram_bounds_ctx_scaling_hf_token_dynamic_ctx_and_health_cleanup(
     )
     assert fail_resp.status_code == 503
     assert any("--stop" in cmd for cmd in executed_list)
+
+
+def test_deploy_explicit_context_length_gates_on_scaled_vram_and_aligned_timeouts() -> None:
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        llama_server_base_url="http://127.0.0.1:8080",
+    )
+    store = SessionStore()
+    session = store.create_session(
+        user=UserProfile(id="u-ctx", email="ctx@example.com", name="Ctx User"),
+        access_token="ya29.ctx",
+    )
+    session.runtime_session_id = "colab-rt-l4"
+    session.runtime_state = "running"
+    # L4 has 22.49 GB VRAM. qwen2.5-coder-32b-q4_k_m needs 19.85 + 3.60 + 1.5 = 24.95 GB at 16384 ctx,
+    # but with explicit context_length=4096 it needs 19.85 + 0.90 + 1.5 = 22.25 GB <= 22.49 GB!
+    session.gpu = parse_nvidia_smi_output("NVIDIA L4, 23034, 22450")
+
+    executed: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://colaboratory.googleapis.com/mcp":
+            body = json.loads(request.content.decode("utf-8"))
+            executed.append(body["params"]["arguments"].get("code", ""))
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": '{"ok": true}', "stderr": ""}})
+        if str(request.url) == "http://127.0.0.1:8080/health":
+            return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(404)
+
+    bridge = ColabBridge(settings=settings, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    # Without explicit context_length -> 24.95 > 22.49 -> 422
+    default_ctx_resp = client.post(
+        "/models/deploy",
+        json={"model_id": "qwen2.5-coder-32b-q4_k_m"},
+    )
+    assert default_ctx_resp.status_code == 422
+
+    # With explicit context_length=4096 -> 22.25 <= 22.49 -> 200 and passes --health-timeout 180
+    explicit_ctx_resp = client.post(
+        "/models/deploy",
+        json={"model_id": "qwen2.5-coder-32b-q4_k_m", "context_length": 4096},
+    )
+    assert explicit_ctx_resp.status_code == 200
+    assert explicit_ctx_resp.json()["context_length"] == 4096
+    assert any("--health-timeout 180" in code for code in executed)
+    assert store.get_deploy_lock(session.session_id) is store.get_deploy_lock(session.session_id)
+
+
+def test_parse_last_json_object_and_multiline_dynamic_ctx_deploy() -> None:
+    from app.routers.models import _parse_last_json_object
+
+    multiline_stdout = (
+        "[start_llama_server] probing GPU VRAM...\n"
+        '{"not": "final", "nested": {"k": 1}}\n'
+        "{\n"
+        '  "ok": true,\n'
+        '  "pid": 4321,\n'
+        '  "dynamic_ctx": 5120,\n'
+        '  "nested": {"inner": 2},\n'
+        '  "base_url": "http://127.0.0.1:8080"\n'
+        "}\n"
+    )
+    parsed = _parse_last_json_object(multiline_stdout)
+    assert parsed["dynamic_ctx"] == 5120
+    assert parsed["pid"] == 4321
+    assert parsed["nested"] == {"inner": 2}
+    assert _parse_last_json_object("no json here\n{broken") == {}
+
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        llama_server_base_url="http://127.0.0.1:8080",
+    )
+    store = SessionStore()
+    session = store.create_session(
+        user=UserProfile(id="u-ml", email="ml@example.com", name="Multiline"),
+        access_token="ya29.ml",
+    )
+    session.runtime_session_id = "colab-rt-ml"
+    session.runtime_state = "running"
+    session.gpu = parse_nvidia_smi_output("Tesla T4, 15360, 14900")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://colaboratory.googleapis.com/mcp":
+            body = json.loads(request.content.decode("utf-8"))
+            code = body["params"]["arguments"].get("code", "")
+            if "start_llama_server.py" in code and "--stop" not in code:
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "stdout": "[llama] starting\n"
+                            + json.dumps(
+                                {
+                                    "ok": True,
+                                    "pid": 999,
+                                    "dynamic_ctx": 5120,
+                                    "base_url": "http://127.0.0.1:8080",
+                                },
+                                indent=2,
+                            )
+                            + "\n",
+                            "stderr": "",
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": '{"ok": true}', "stderr": ""}},
+            )
+        if str(request.url) == "http://127.0.0.1:8080/health":
+            return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(404)
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    resp = client.post(
+        "/models/deploy",
+        json={"model_id": "qwen2.5-coder-7b-q4_k_m", "context_length": 8192},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["context_length"] == 5120
+
+
+def test_deploy_refreshes_activity_and_handles_mid_deploy_runtime_stop(monkeypatch) -> None:
+    import asyncio
+    import time
+    import app.routers.models as models_router
+
+    monkeypatch.setattr(models_router, "DEPLOY_ACTIVITY_KEEPALIVE_INTERVAL_SECONDS", 0.05)
+
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        llama_server_base_url="http://127.0.0.1:8080",
+    )
+    store = SessionStore()
+    session = store.create_session(
+        user=UserProfile(id="u-race", email="race@example.com", name="Race"),
+        access_token="ya29.race",
+    )
+    session.runtime_session_id = "runtimes/rt-race/sessions/s1"
+    session.runtime_state = "warning_25m"
+    session.warning_active = True
+    session.gpu = parse_nvidia_smi_output("Tesla T4, 15360, 14900")
+    stale_ts = time.time() - 1600
+    session.last_activity_ts = stale_ts
+
+    touched_calls: list[str] = []
+    seen_sids: list[object] = []
+
+    async def fake_touch_activity_file(**kwargs):
+        seen_sids.append(kwargs.get("runtime_session_id"))
+        touched_calls.append(str(kwargs.get("runtime_session_id")))
+
+    async def slow_download_then_ok(**kwargs):
+        seen_sids.append(kwargs.get("runtime_session_id"))
+        await asyncio.sleep(0.14)
+        from app.services.colab_bridge import ColabExecutionResult
+
+        cmd = str(kwargs.get("command", ""))
+        if "start_llama_server.py" in cmd:
+            return ColabExecutionResult(
+                status="ok",
+                stdout=json.dumps({"ok": True, "dynamic_ctx": 4096}, indent=2),
+                stderr="",
+                exit_code=0,
+            )
+        return ColabExecutionResult(status="ok", stdout='{"ok": true}', stderr="", exit_code=0)
+
+    def health_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://127.0.0.1:8080/health":
+            return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(404)
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(health_handler)),
+    )
+    monkeypatch.setattr(bridge, "touch_activity_file", fake_touch_activity_file)
+    monkeypatch.setattr(bridge, "execute_shell", slow_download_then_ok)
+
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    ok_resp = client.post(
+        "/models/deploy",
+        json={"model_id": "qwen2.5-coder-7b-q4_k_m", "context_length": 8192},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["context_length"] == 4096
+    assert session.last_activity_ts > stale_ts
+    assert session.warning_active is False
+    assert session.runtime_state == "running"
+    assert len(touched_calls) >= 2  # initial stale touch + periodic keepalive during download
+
+    # Now simulate /runtime/stop (or 30m watchdog) clearing runtime_session_id mid-deploy
+    session.active_model_id = None
+    session.llama_server_healthy = False
+
+    async def clear_runtime_mid_download(**kwargs):
+        seen_sids.append(kwargs.get("runtime_session_id"))
+        session.runtime_session_id = None
+        session.runtime_state = "disconnected"
+        session.gpu = None
+        from app.services.colab_bridge import ColabExecutionResult
+
+        return ColabExecutionResult(status="ok", stdout='{"ok": true}', stderr="", exit_code=0)
+
+    seen_sids.clear()
+    monkeypatch.setattr(bridge, "execute_shell", clear_runtime_mid_download)
+    conflict_resp = client.post(
+        "/models/deploy",
+        json={"model_id": "qwen2.5-coder-7b-q4_k_m", "context_length": 8192},
+    )
+    assert conflict_resp.status_code == 409
+    assert all(isinstance(sid, str) and sid for sid in seen_sids)
+    assert session.active_model_id is None
+    assert session.llama_server_healthy is False
+
+
+def test_provision_llama_server_skips_nightly_tag_and_cudart_archive(tmp_path, monkeypatch) -> None:
+    import io
+    import tarfile
+    import runtime_scripts.start_llama_server as sls
+
+    monkeypatch.setattr(sls.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sls.platform, "machine", lambda: "x86_64")
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        exe_data = b"#!/bin/sh\necho ok\n"
+        info = tarfile.TarInfo("build/bin/llama-server")
+        info.size = len(exe_data)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(exe_data))
+        so_data = b"\x7fELF"
+        so_info = tarfile.TarInfo("build/bin/libllama.so.0.0.1")
+        so_info.size = len(so_data)
+        tf.addfile(so_info, io.BytesIO(so_data))
+        sym_info = tarfile.TarInfo("build/bin/libllama.so.0")
+        sym_info.type = tarfile.SYMTYPE
+        sym_info.linkname = "libllama.so.0.0.1"
+        tf.addfile(sym_info)
+
+    tar_bytes = tar_buf.getvalue()
+    releases_payload = [
+        {
+            "tag_name": "v1.1.1",
+            "assets": [
+                {
+                    "name": "nightly-tag.txt",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/v1.1.1/nightly-tag.txt",
+                }
+            ],
+        },
+        {
+            "tag_name": "b13065",
+            "assets": [
+                {
+                    "name": "cudart-llama-b13065-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13065/cudart-llama-b13065-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                },
+                {
+                    "name": "llama-b13065-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13065/llama-b13065-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                },
+            ],
+        },
+    ]
+
+    downloaded_urls: list[str] = []
+
+    class _Resp:
+        def __init__(self, raw: bytes) -> None:
+            self._bio = io.BytesIO(raw)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self) -> "_Resp":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    class _Opener:
+        def open(self, req, timeout: float = 30.0) -> _Resp:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            downloaded_urls.append(url)
+            if "api.github.com" in url:
+                return _Resp(json.dumps(releases_payload).encode("utf-8"))
+            return _Resp(tar_bytes)
+
+    monkeypatch.setattr(sls, "_build_release_opener", lambda: _Opener())
+
+    bin_path = sls.provision_llama_server_binary(install_dir=tmp_path / "bin")
+    assert downloaded_urls[0] == sls.LLAMA_CPP_RELEASES_API
+    assert downloaded_urls[1].endswith("/llama-b13065-bin-ubuntu-cuda-12.8-x64.tar.gz")
+    assert bin_path.endswith("llama-server")
+    assert (tmp_path / "bin" / "llama-server").is_file()
+    assert (tmp_path / "bin" / "libllama.so.0").exists()

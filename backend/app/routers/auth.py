@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import math
 import time
 from typing import Literal, Optional
 from urllib.parse import urlencode, urlparse, urlunparse
@@ -29,7 +30,7 @@ from app.services.session_store import (
     require_authenticated_session,
     set_session_cookie,
 )
-from app.services.ws_manager import get_ws_manager
+from app.services.ws_manager import WebSocketManager, get_ws_manager
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -49,7 +50,10 @@ def _extract_request_hostname(request: Request) -> str:
     if not raw_host:
         host_hdr = (request.headers.get("host") or "").strip()
         if host_hdr:
-            raw_host = urlparse(f"//{host_hdr}").hostname
+            try:
+                raw_host = urlparse(f"//{host_hdr}").hostname
+            except ValueError:
+                raw_host = None
     return (raw_host or "").strip().lower()
 
 
@@ -57,13 +61,37 @@ def _extract_origin_from_header(raw_header: str) -> str:
     cleaned = raw_header.strip()
     if not cleaned:
         return ""
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError:
+        return ""
+
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https", "tauri") or not parsed.netloc:
         return ""
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return ""
-    return f"{scheme}://{parsed.netloc}".rstrip("/")
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        return ""
+    if port is not None and not (1 <= port <= 65535):
+        return ""
+
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{host_part}:{port}" if port is not None else host_part
+    return f"{scheme}://{netloc}"
+
+
+def _parse_expires_in(value: object) -> Optional[int]:
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ):
+        return max(0, int(value))
+    return None
 
 
 def _resolve_loopback_targets(request: Request, settings: Settings) -> tuple[str, str]:
@@ -232,6 +260,7 @@ async def auth_callback(
     error: Optional[str] = Query(default=None),
     settings: Settings = Depends(get_settings),
     store: SessionStore = Depends(get_session_store),
+    ws_manager: WebSocketManager = Depends(get_ws_manager),
     http_client: Optional[httpx.AsyncClient] = Depends(get_oauth_http_client),
 ) -> Response:
     reject_sid_in_query(request.query_params)
@@ -251,12 +280,16 @@ async def auth_callback(
     cookie_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
 
     if error:
-        if cookie_state and state and hmac.compare_digest(cookie_state, state):
+        state_matches = bool(
+            cookie_state and state and hmac.compare_digest(cookie_state, state)
+        )
+        if state_matches and state:
             store.consume_oauth_state(state)
         return _callback_error_response(
             status.HTTP_400_BAD_REQUEST,
             f"Central Auth Proxy returned error: {error}",
             settings,
+            clear_state_cookie=state_matches,
         )
     if not exchange_code or not state:
         return _callback_error_response(
@@ -302,11 +335,24 @@ async def auth_callback(
                 )
 
             token_payload = exchange_resp.json()
-            access_token = token_payload.get("access_token") if isinstance(token_payload, dict) else None
-            if not access_token:
+            if not isinstance(token_payload, dict):
+                return _callback_error_response(
+                    status.HTTP_502_BAD_GATEWAY,
+                    "Central Auth Proxy exchange response must be a JSON object.",
+                    settings,
+                )
+            access_token = token_payload.get("access_token")
+            if not isinstance(access_token, str) or not access_token:
                 return _callback_error_response(
                     status.HTTP_502_BAD_GATEWAY,
                     "Central Auth Proxy exchange response missing access_token.",
+                    settings,
+                )
+            refresh_token = token_payload.get("refresh_token")
+            if refresh_token is not None and not isinstance(refresh_token, str):
+                return _callback_error_response(
+                    status.HTTP_502_BAD_GATEWAY,
+                    "Central Auth Proxy exchange response contained invalid refresh_token.",
                     settings,
                 )
 
@@ -327,6 +373,35 @@ async def auth_callback(
                     "Google userinfo endpoint returned invalid JSON payload.",
                     settings,
                 )
+
+            raw_id = profile_data.get("id")
+            if raw_id is None or raw_id == "":
+                raw_id = profile_data.get("sub")
+            raw_email = profile_data.get("email")
+            raw_name = profile_data.get("name")
+            raw_picture = profile_data.get("picture")
+            if (
+                not isinstance(raw_id, str)
+                or not isinstance(raw_email, str)
+                or (raw_picture is not None and not isinstance(raw_picture, str))
+                or (raw_name is not None and not isinstance(raw_name, str))
+            ):
+                return _callback_error_response(
+                    status.HTTP_502_BAD_GATEWAY,
+                    "Google userinfo endpoint returned invalid profile field types.",
+                    settings,
+                )
+
+            user = UserProfile(
+                id=raw_id,
+                email=raw_email,
+                name=raw_name or raw_email or "Google User",
+                picture=raw_picture,
+                verified_email=(
+                    profile_data.get("verified_email") is True
+                    or profile_data.get("email_verified") is True
+                ),
+            )
     except (httpx.HTTPError, ValueError):
         return _callback_error_response(
             status.HTTP_502_BAD_GATEWAY,
@@ -334,13 +409,6 @@ async def auth_callback(
             settings,
         )
 
-    user = UserProfile(
-        id=str(profile_data.get("id") or profile_data.get("sub") or ""),
-        email=str(profile_data.get("email", "")),
-        name=str(profile_data.get("name") or profile_data.get("email", "Google User")),
-        picture=profile_data.get("picture"),
-        verified_email=profile_data.get("verified_email") is True,
-    )
     if not user.id or not user.email:
         return _callback_error_response(
             status.HTTP_502_BAD_GATEWAY,
@@ -357,13 +425,13 @@ async def auth_callback(
     existing_sid = request.cookies.get(settings.session_cookie_name)
     if existing_sid:
         store.delete_session(existing_sid)
+        await ws_manager.close_session_connections(existing_sid)
 
-    expires_in = token_payload.get("expires_in")
     session = store.create_session(
         user=user,
         access_token=access_token,
-        refresh_token=token_payload.get("refresh_token"),
-        expires_in=int(expires_in) if isinstance(expires_in, (int, float)) else None,
+        refresh_token=refresh_token,
+        expires_in=_parse_expires_in(token_payload.get("expires_in")),
         llama_server_url=settings.llama_server_base_url,
     )
 
@@ -459,21 +527,34 @@ async def auth_refresh(
                 detail="Central Auth Proxy refresh endpoint returned malformed JSON.",
             )
 
-        new_access_token = payload.get("access_token") if isinstance(payload, dict) else None
-        if not new_access_token:
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Central Auth Proxy refresh endpoint returned invalid JSON payload.",
+            )
+
+        new_access_token = payload.get("access_token")
+        if not isinstance(new_access_token, str) or not new_access_token:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Central Auth Proxy refresh response missing access_token.",
             )
 
-        raw_expires = payload.get("expires_in", 3600)
-        expires_in = max(0, int(raw_expires)) if isinstance(raw_expires, (int, float)) else 3600
+        new_refresh_token = payload.get("refresh_token")
+        if new_refresh_token is not None and not isinstance(new_refresh_token, str):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Central Auth Proxy refresh response contained invalid refresh_token.",
+            )
+
+        parsed_expires = _parse_expires_in(payload.get("expires_in"))
+        expires_in = parsed_expires if parsed_expires is not None else 3600
         refreshed_at = time.time()
 
         updated = store.update_tokens(
             session.session_id,
             access_token=new_access_token,
-            refresh_token=payload.get("refresh_token"),
+            refresh_token=new_refresh_token,
             expires_in=expires_in,
         )
         if updated is None:
@@ -496,13 +577,11 @@ async def auth_logout(
     response: Response,
     settings: Settings = Depends(get_settings),
     store: SessionStore = Depends(get_session_store),
+    ws_manager: WebSocketManager = Depends(get_ws_manager),
 ) -> LogoutResponse:
     session_id = extract_session_id_from_request(request, settings)
     store.delete_session(session_id)
     if session_id:
-        ws_manager = get_ws_manager()
-        close_fn = getattr(ws_manager, "close_session_connections", None)
-        if callable(close_fn):
-            await close_fn(session_id)
+        await ws_manager.close_session_connections(session_id)
     clear_session_cookie(response, settings)
     return LogoutResponse(ok=True, message="Signed out successfully")

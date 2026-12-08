@@ -43,6 +43,7 @@ export function buildVercelEnv(rawEnv: ProcessEnvMap = readProcessEnv()): Env {
     KV_REST_API_URL: rawEnv.KV_REST_API_URL?.trim() || undefined,
     KV_REST_API_TOKEN: rawEnv.KV_REST_API_TOKEN?.trim() || undefined,
     AUTH_PROXY_ENCRYPTION_KEY: rawEnv.AUTH_PROXY_ENCRYPTION_KEY?.trim() || undefined,
+    VERCEL: rawEnv.VERCEL?.trim() || "1",
   };
 }
 

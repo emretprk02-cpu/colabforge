@@ -382,10 +382,12 @@ def save_workspace_and_logs(
             shutil.copy2(src, dst)
             saved_notebooks.append(dst)
 
-        # Also archive modified workspace files into a compressed tarball excluding symlinks
+        # Also archive modified workspace files into a compressed tarball excluding symlinks (50 MiB cap)
+        MAX_WORKSPACE_ARCHIVE_BYTES = 50 * 1024 * 1024
         ws_entries = [p for p in ws_path.iterdir() if not p.is_symlink()]
         if ws_entries:
             archive_path = session_dir / "workspace_snapshot.tar.gz"
+            archived_bytes = 0
 
             def _skip_symlinks(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
                 if tarinfo.issym() or tarinfo.islnk():
@@ -393,7 +395,22 @@ def save_workspace_and_logs(
                 return tarinfo
 
             with tarfile.open(archive_path, "w:gz") as tar:
-                tar.add(ws_path, arcname=ws_path.name, filter=_skip_symlinks)
+                for entry in sorted(ws_path.rglob("*")):
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    try:
+                        entry.resolve().relative_to(ws_resolved)
+                        file_size = entry.stat().st_size
+                    except (OSError, ValueError):
+                        continue
+                    if archived_bytes + file_size > MAX_WORKSPACE_ARCHIVE_BYTES:
+                        _log(
+                            f"Workspace snapshot archive reached 50 MiB cap; skipping '{entry}'."
+                        )
+                        continue
+                    arcname = str(Path(ws_path.name) / entry.relative_to(ws_path))
+                    tar.add(entry, arcname=arcname, recursive=False, filter=_skip_symlinks)
+                    archived_bytes += file_size
 
     saved_notebook_str: str | None = None
     if len(saved_notebooks) == 1:
@@ -449,6 +466,29 @@ def _is_running_on_colab() -> bool:
     )
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects on watchdog idle-signal requests so secrets are never forwarded."""
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_307
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Blocked HTTP {code} redirect to {newurl}",
+            headers,  # type: ignore[arg-type]
+            fp,  # type: ignore[arg-type]
+        )
+
+
 def send_idle_signal(
     backend_url: str | None,
     watchdog_secret: str | None,
@@ -460,14 +500,28 @@ def send_idle_signal(
         _log(f"Backend URL not configured; skipping remote idle-signal delivery for {payload.get('event')}.")
         return False
 
-    if _is_loopback_url(backend_url) and _is_running_on_colab():
+    cleaned_url = backend_url.strip()
+    parsed = urllib.parse.urlsplit(cleaned_url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        _log(f"Invalid backend URL '{backend_url}'; skipping remote idle-signal delivery.")
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        _log("Refusing backend URL containing userinfo credentials for idle-signal delivery.")
+        return False
+
+    is_loopback = _is_loopback_url(cleaned_url)
+    if is_loopback and _is_running_on_colab():
         _log(
             f"Skipping unreachable loopback backend URL '{backend_url}' from inside Colab VM "
             f"for {payload.get('event')}."
         )
         return False
+    if not is_loopback and scheme != "https":
+        _log(f"Refusing non-HTTPS non-loopback backend URL '{backend_url}' for idle-signal delivery.")
+        return False
 
-    endpoint = f"{backend_url.rstrip('/')}/runtime/idle-signal"
+    endpoint = f"{cleaned_url.rstrip('/')}/runtime/idle-signal"
     body = json.dumps(payload).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -476,10 +530,11 @@ def send_idle_signal(
     if watchdog_secret:
         headers["X-Watchdog-Secret"] = watchdog_secret.strip()
 
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     for attempt in range(1, HTTP_POST_RETRIES + 1):
         req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 status = getattr(resp, "status", 200)
                 if 200 <= status < 300:
                     _log(f"Delivered '{payload.get('event')}' to {endpoint} (HTTP {status}).")
@@ -491,7 +546,7 @@ def send_idle_signal(
                 f"HTTP {exc.code} delivering '{payload.get('event')}' to {endpoint} "
                 f"(attempt {attempt}/{HTTP_POST_RETRIES}): {detail}"
             )
-            if exc.code in {400, 401, 403, 422}:
+            if 300 <= exc.code < 400 or exc.code in {400, 401, 403, 422}:
                 return False
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             _log(
@@ -608,23 +663,41 @@ def run_daemon_loop(
                     f"Inactivity threshold reached ({decision.idle_seconds}s >= {shutdown_threshold}s). "
                     "Executing autosave, backend notification, llama-server teardown, and runtime.unassign()."
                 )
-                artifacts = save_workspace_and_logs(
-                    autosave_dir=autosave_dir,
-                    workspace_dir=workspace_dir,
-                    notebook_path=notebook_path,
-                    llama_log_file=llama_log_file,
-                    watchdog_log_file=log_file,
+                artifacts = AutosaveArtifacts(
+                    saved_notebook_path=None,
+                    saved_log_path="",
+                    autosave_dir=str(autosave_dir),
+                    notebook_count=0,
                 )
+                try:
+                    artifacts = save_workspace_and_logs(
+                        autosave_dir=autosave_dir,
+                        workspace_dir=workspace_dir,
+                        notebook_path=notebook_path,
+                        llama_log_file=llama_log_file,
+                        watchdog_log_file=log_file,
+                    )
+                except Exception as exc:
+                    _log(f"30m autosave failed (continuing shutdown): {exc}")
+
                 shutdown_payload: dict[str, object] = {
                     "event": "runtime_auto_closed",
                     "idle_seconds": decision.idle_seconds,
                     "remaining_seconds": 0,
                     "saved_notebook_path": artifacts.saved_notebook_path,
-                    "saved_log_path": artifacts.saved_log_path,
+                    "saved_log_path": artifacts.saved_log_path or None,
                     "reason": "30-minute inactivity watchdog timeout",
                 }
-                send_idle_signal(effective_backend_url, effective_secret, shutdown_payload)
-                stop_managed_llama_server(llama_pid_file)
+                try:
+                    send_idle_signal(effective_backend_url, effective_secret, shutdown_payload)
+                except Exception as exc:
+                    _log(f"30m idle-signal delivery failed (continuing shutdown): {exc}")
+
+                try:
+                    stop_managed_llama_server(llama_pid_file)
+                except Exception as exc:
+                    _log(f"30m llama-server stop failed (continuing shutdown): {exc}")
+
                 unassign_colab_runtime()
                 return 0
 

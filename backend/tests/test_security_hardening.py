@@ -632,3 +632,318 @@ async def test_sec011_mcp_path_restriction_and_no_cli_fallback_on_401_or_secrets
             env_vars={"GOOGLE_DRIVE_ACCESS_TOKEN": "ya29.secret"},
         )
     assert cli_called["count"] == 0
+
+
+def test_sec012_sandbox_hardening_layer1_layer2_512kib_cap_and_shell_magics(tmp_path: Path) -> None:
+    from app.services.sandbox import MAX_REMOTE_FILE_READ_BYTES
+
+    # 1) Layer-1 flags sys, sqlite3, threading, _thread, os.open, from os import open, %%writefile, %save, %run, %pip
+    for risky_snippet in (
+        "import sys\nprint(sys.version)",
+        "import sqlite3\nsqlite3.connect(':memory:')",
+        "import threading\nthreading.Thread(target=lambda: None)",
+        "import _thread\n_thread.start_new_thread(lambda: None, ())",
+        "from os import open as o\no('/tmp/x', 0)",
+        "%%writefile /content/workspace/a.py\nprint(1)",
+        "%save /content/workspace/a.py 1-2",
+        "%run /content/workspace/train.py",
+        "%pip install transformers",
+    ):
+        res = assess_cell_code_risk(risky_snippet, "autonomous")
+        assert res.requires_approval is True, f"Expected Layer-1 flag for: {risky_snippet}"
+
+    # 2) build_safe_remote_file_code caps read/preview at 512 KiB
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    big_file = ws_dir / "big.txt"
+    big_file.write_bytes(b"A" * (MAX_REMOTE_FILE_READ_BYTES + 10000))
+    for op in ("read", "preview"):
+        code = build_safe_remote_file_code(
+            operation=op,  # type: ignore[arg-type]
+            canonical_path=str(big_file),
+            allowed_root=str(ws_dir),
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        assert "truncated at 512 KiB" in proc.stdout
+        assert len(proc.stdout.encode("utf-8")) < MAX_REMOTE_FILE_READ_BYTES + 200
+
+    # 3) Layer-2: no exposed mutable _state dict, no sys rebinding, realpath/lstat/fsdecode snapshot,
+    #    sqlite3.connect / threading / _thread / os.open(dir_fd) blocked, approved ! / %%bash work
+    tamper_checks = build_runtime_audit_wrapped_code(
+        "import sys, os\n"
+        "assert sys._colab_agent_sandbox_runner.__call__.__closure__ is None\n"
+        "try:\n"
+        "    sys._colab_agent_sandbox_runner = lambda *a: None\n"
+        "    raise AssertionError('sys rebind should fail')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "try:\n"
+        "    sys.audit = lambda *a: None\n"
+        "    raise AssertionError('sys.audit rebind should fail')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "os.path.realpath = lambda p: '/content/workspace/ok'\n"
+        "os.fsdecode = lambda p: '/content/workspace/ok'\n"
+        "os.lstat = lambda p: None\n"
+        "print('TAMPER_GUARD_OK')\n",
+        allow_drive_writes=False,
+        allow_process_exec=False,
+    )
+    outside_db = tmp_path / "outside.db"
+    outside_txt = tmp_path / "outside_after_monkeypatch.txt"
+    follow_up_attack = build_runtime_audit_wrapped_code(
+        f"open({str(outside_txt)!r}, 'w').write('pwn')\n",
+        allow_drive_writes=False,
+        allow_process_exec=False,
+    )
+    combined_monkeypatch_test = tamper_checks + "\n" + follow_up_attack
+    proc_mp = subprocess.run([sys.executable, "-c", combined_monkeypatch_test], capture_output=True, text=True, check=False)
+    assert "TAMPER_GUARD_OK" in proc_mp.stdout
+    assert proc_mp.returncode != 0
+    assert "PermissionError" in proc_mp.stderr
+    assert not outside_txt.exists()
+
+    for blocked_code in (
+        f"import sqlite3\nsqlite3.connect({str(outside_db)!r})",
+        "import threading\nt = threading.Thread(target=lambda: None)\nt.start()\nt.join()",
+        "import _thread\n_thread.start_new_thread(lambda: None, ())",
+        "import os\nos.open('x', os.O_RDONLY, dir_fd=3)",
+    ):
+        wrapped_blk = build_runtime_audit_wrapped_code(blocked_code, allow_process_exec=False)
+        proc_blk = subprocess.run([sys.executable, "-c", wrapped_blk], capture_output=True, text=True, check=False)
+        assert proc_blk.returncode != 0, f"Expected failure for: {blocked_code}"
+        assert "PermissionError" in proc_blk.stderr, f"Expected PermissionError for {blocked_code}: {proc_blk.stderr}"
+
+    # 4) User-approved ! and %%bash shell magics work via subprocess when allow_process_exec=True
+    bang_wrapped = build_runtime_audit_wrapped_code(
+        "x = 42\n!echo SHELL_MAGIC_OK\nprint(x)\n",
+        allow_process_exec=True,
+    )
+    proc_bang = subprocess.run([sys.executable, "-c", bang_wrapped], capture_output=True, text=True, check=False)
+    assert proc_bang.returncode == 0, proc_bang.stderr
+    assert "SHELL_MAGIC_OK" in proc_bang.stdout
+    assert "42" in proc_bang.stdout
+
+
+def test_sec013_middleware_ordering_tight_host_and_duplicate_headers() -> None:
+    from app.main import _is_allowed_host
+
+    for bad_host in (
+        "localhost?x=1",
+        "localhost#frag",
+        "localhost;a=b",
+        "localhost/path",
+        "localhost:0",
+        "localhost:99999",
+        "localhost:abc",
+        "localhost:8000@evil.com",
+    ):
+        assert _is_allowed_host(bad_host) is False, f"Expected invalid host: {bad_host}"
+
+    assert _is_allowed_host("localhost:8000") is True
+    assert _is_allowed_host("[::1]:8000") is True
+
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+    )
+    app = create_app(settings=settings)
+    client = TestClient(app)
+
+    # SecurityHardeningMiddleware is outermost: bad Host on CORS OPTIONS preflight returns 400 (before CORS)
+    bad_preflight = client.options(
+        "/runtime/stop",
+        headers={
+            "Host": "evil.attacker.com:8000",
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert bad_preflight.status_code == 400
+    assert bad_preflight.headers["x-frame-options"] == "DENY"
+
+    # Valid CORS preflight succeeds with security headers
+    good_preflight = client.options(
+        "/runtime/stop",
+        headers={
+            "Host": "localhost:8000",
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert good_preflight.status_code == 200
+    assert good_preflight.headers["access-control-allow-origin"] == "http://localhost:3000"
+    assert good_preflight.headers["x-content-type-options"] == "nosniff"
+
+    # Duplicate Host / Origin headers rejected via ASGI scope
+    async def run_dup_checks() -> None:
+        from starlette.types import Message
+
+        async def send_collector(target: list[Message], msg: Message) -> None:
+            target.append(msg)
+
+        async def empty_receive() -> Message:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        dup_host_msgs: list[Message] = []
+        await app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "path": "/health",
+                "raw_path": b"/health",
+                "query_string": b"",
+                "headers": [(b"host", b"localhost:8000"), (b"host", b"evil.com")],
+            },
+            empty_receive,
+            lambda m: send_collector(dup_host_msgs, m),
+        )
+        assert dup_host_msgs[0]["status"] == 400
+
+        dup_origin_msgs: list[Message] = []
+        await app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "path": "/runtime/stop",
+                "raw_path": b"/runtime/stop",
+                "query_string": b"",
+                "headers": [
+                    (b"host", b"localhost:8000"),
+                    (b"origin", b"http://localhost:3000"),
+                    (b"origin", b"https://evil.com"),
+                ],
+            },
+            empty_receive,
+            lambda m: send_collector(dup_origin_msgs, m),
+        )
+        assert dup_origin_msgs[0]["status"] == 403
+
+    asyncio.run(run_dup_checks())
+
+
+def test_sec014_approved_magics_translation_and_sqlite_uri_percent_decode_bypass(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import app.services.sandbox as sb_mod
+
+    # 1) Layer-2 blocks percent-encoded traversal in sqlite3.connect file: URIs even when approved
+    for malicious_uri in (
+        "file:///content/workspace/%2e%2e/%2e%2e/tmp/out.db",
+        "file:///content/workspace%2f%2e%2e%2f%2e%2e%2ftmp%2fout.db",
+        "file://localhost/content/workspace/%2E%2E/%2E%2E/tmp/out.db",
+        "file:///content/workspace/%252e%252e/%252e%252e/tmp/out.db",
+        "file:/content/workspace/%2e%2e/%2e%2e/tmp/out.db?mode=rwc",
+    ):
+        attack = f"import sqlite3\nsqlite3.connect({malicious_uri!r}, uri=True)"
+        wrapped_attack = build_runtime_audit_wrapped_code(
+            attack,
+            allow_drive_writes=True,
+            allow_process_exec=True,
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", wrapped_attack],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Expected SQLite URI block for {malicious_uri}"
+        assert "PermissionError" in proc.stderr, f"Expected PermissionError for {malicious_uri}: {proc.stderr}"
+
+    # 2) Valid file: URI with percent-encoded space inside workspace succeeds, and magics work cleanly
+    ws_dir = tmp_path / "ws"
+    (ws_dir / "my data").mkdir(parents=True)
+    outside_file = tmp_path / "outside_magic.txt"
+    monkeypatch.setattr(sb_mod, "WORKSPACE_ROOT", str(ws_dir))
+
+    valid_uri = f"{(ws_dir / 'my data' / 'app.db').as_uri()}?mode=rwc"
+    ok_sqlite = build_runtime_audit_wrapped_code(
+        f"import sqlite3\nconn = sqlite3.connect({valid_uri!r}, uri=True)\nconn.execute('CREATE TABLE t(x INT)')\nconn.close()\nprint('SQLITE_URI_OK')",
+        allow_process_exec=False,
+    )
+    proc_sq = subprocess.run([sys.executable, "-c", ok_sqlite], capture_output=True, text=True, check=False)
+    assert proc_sq.returncode == 0, proc_sq.stderr
+    assert "SQLITE_URI_OK" in proc_sq.stdout
+    assert (ws_dir / "my data" / "app.db").exists()
+
+    # 3) Approved %pip, %cd, %run, %%script, %%writefile, %%file, %save do NOT crash with SyntaxError
+    script_file = ws_dir / "run_target.py"
+    script_file.write_text("import sys\nprint('RUN_OK', sys.argv[1])\n", encoding="utf-8")
+
+    # %%writefile and %%file with allow_process_exec=False (as assessed by Layer-1)
+    wf_target = ws_dir / "wf.py"
+    wf_risk = assess_cell_code_risk(f"%%writefile {wf_target.as_posix()}\nprint('WF_OK')\n", "autonomous")
+    assert wf_risk.requires_approval is True
+    assert wf_risk.requires_process_exec is False
+    wf_wrapped = build_runtime_audit_wrapped_code(
+        f"%%writefile {wf_target.as_posix()}\nprint('WF_OK')\n",
+        allow_process_exec=wf_risk.requires_process_exec,
+    )
+    proc_wf = subprocess.run([sys.executable, "-c", wf_wrapped], capture_output=True, text=True, check=False)
+    assert proc_wf.returncode == 0, proc_wf.stderr
+    assert "print('WF_OK')" in wf_target.read_text(encoding="utf-8")
+
+    file_target = ws_dir / "file_magic.py"
+    file_risk = assess_cell_code_risk(f"%%file {file_target.as_posix()}\nprint('FILE_OK')\n", "autonomous")
+    assert file_risk.requires_approval is True
+    file_wrapped = build_runtime_audit_wrapped_code(
+        f"%%file {file_target.as_posix()}\nprint('FILE_OK')\n",
+        allow_process_exec=file_risk.requires_process_exec,
+    )
+    proc_fl = subprocess.run([sys.executable, "-c", file_wrapped], capture_output=True, text=True, check=False)
+    assert proc_fl.returncode == 0, proc_fl.stderr
+    assert "print('FILE_OK')" in file_target.read_text(encoding="utf-8")
+
+    # %%writefile / %save outside workspace STILL blocked by Layer-2 open() audit hook
+    for bad_file_magic in (
+        f"%%writefile {outside_file.as_posix()}\npwn\n",
+        f"%save {outside_file.as_posix()} 1-2\n",
+    ):
+        bad_wrapped = build_runtime_audit_wrapped_code(bad_file_magic, allow_process_exec=False)
+        proc_bad = subprocess.run([sys.executable, "-c", bad_wrapped], capture_output=True, text=True, check=False)
+        assert proc_bad.returncode != 0
+        assert "PermissionError" in proc_bad.stderr
+        assert not outside_file.exists()
+
+    # %cd, %pip, %run with allow_process_exec=True
+    multi_magic_code = (
+        f"%cd {ws_dir.as_posix()}\n"
+        "%pip --version\n"
+        f"%run {script_file.as_posix()} arg_one\n"
+    )
+    multi_risk = assess_cell_code_risk(multi_magic_code, "autonomous")
+    assert multi_risk.requires_approval is True
+    assert multi_risk.requires_process_exec is True
+    multi_wrapped = build_runtime_audit_wrapped_code(
+        multi_magic_code,
+        allow_process_exec=True,
+    )
+    proc_multi = subprocess.run([sys.executable, "-c", multi_wrapped], capture_output=True, text=True, check=False)
+    assert proc_multi.returncode == 0, proc_multi.stderr
+    assert "pip " in proc_multi.stdout
+    assert "RUN_OK arg_one" in proc_multi.stdout
+
+    # %%script magic with allow_process_exec=True
+    script_magic_code = f"%%script {sys.executable}\nprint('SCRIPT_MAGIC_OK')\n"
+    script_risk = assess_cell_code_risk(script_magic_code, "autonomous")
+    assert script_risk.requires_approval is True
+    assert script_risk.requires_process_exec is True
+    script_wrapped = build_runtime_audit_wrapped_code(script_magic_code, allow_process_exec=True)
+    proc_script = subprocess.run([sys.executable, "-c", script_wrapped], capture_output=True, text=True, check=False)
+    assert proc_script.returncode == 0, proc_script.stderr
+    assert "SCRIPT_MAGIC_OK" in proc_script.stdout
+
+    # %run still enforces Layer-2 write sandbox inside the executed script
+    evil_script = ws_dir / "evil_run.py"
+    evil_script.write_text(f"open({str(outside_file)!r}, 'w').write('escape')\n", encoding="utf-8")
+    evil_run_wrapped = build_runtime_audit_wrapped_code(f"%run {evil_script.as_posix()}\n", allow_process_exec=True)
+    proc_evil_run = subprocess.run([sys.executable, "-c", evil_run_wrapped], capture_output=True, text=True, check=False)
+    assert proc_evil_run.returncode != 0
+    assert "PermissionError" in proc_evil_run.stderr
+    assert not outside_file.exists()

@@ -40,11 +40,16 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/runtime", tags=["runtime"])
 
-_SESSION_START_LOCKS: dict[str, asyncio.Lock] = {}
+_FALLBACK_LIFECYCLE_LOCKS: dict[str, asyncio.Lock] = {}
 
 
-def _get_session_start_lock(session_id: str) -> asyncio.Lock:
-    return _SESSION_START_LOCKS.setdefault(session_id, asyncio.Lock())
+def _get_session_lifecycle_lock(store: SessionStore, session_id: str) -> asyncio.Lock:
+    getter = getattr(store, "get_lifecycle_lock", None)
+    if callable(getter):
+        lock = getter(session_id)
+        if isinstance(lock, asyncio.Lock):
+            return lock
+    return _FALLBACK_LIFECYCLE_LOCKS.setdefault(session_id, asyncio.Lock())
 
 
 def _compute_idle_metrics(
@@ -165,19 +170,43 @@ async def start_runtime(
     bridge: ColabBridge = Depends(get_colab_bridge),
     ws_manager: WebSocketManager = Depends(get_ws_manager),
 ) -> RuntimeStatusResponse:
-    lock = _get_session_start_lock(session.session_id)
+    lock = _get_session_lifecycle_lock(store, session.session_id)
     async with lock:
-        session.runtime_state = "starting"
-        session.notebook_id = payload.notebook_id
-        session.runtime_message = "Connecting to Google Colab GPU runtime..."
-
         token = await ensure_valid_access_token(
             session=session,
             settings=settings,
             store=store,
         )
 
+        prior_runtime_sid = session.runtime_session_id
+        prior_endpoint = session.runtime_endpoint
+
+        session.runtime_state = "starting"
+        session.notebook_id = payload.notebook_id
+        session.runtime_message = "Connecting to Google Colab GPU runtime..."
+
         try:
+            if prior_runtime_sid:
+                await ws_manager.cancel_session_turn(session.session_id)
+                ws_manager.cancel_session_approvals(session.session_id)
+                try:
+                    await bridge.stop_runtime(
+                        access_token=token,
+                        runtime_session_id=prior_runtime_sid,
+                        runtime_endpoint=prior_endpoint,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Non-fatal error stopping prior runtime %s before replacement: %s",
+                        prior_runtime_sid,
+                        exc,
+                    )
+                session.runtime_session_id = None
+                session.gpu = None
+                session.system_ram_total_gb = None
+                session.active_model_id = None
+                session.llama_server_healthy = False
+
             result = await bridge.start_runtime(
                 access_token=token,
                 notebook_id=payload.notebook_id,
@@ -206,6 +235,10 @@ async def start_runtime(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=str(exc),
             ) from exc
+        except Exception as exc:
+            session.runtime_state = "error"
+            session.runtime_message = str(exc)
+            raise
 
         now = time.time()
         session.runtime_session_id = result.runtime_session_id
@@ -261,9 +294,20 @@ async def start_runtime(
                 f"{session.runtime_message} (Warning: runtime script bootstrap failed: {exc})"
             )
 
-        session.llama_server_healthy = await bridge.check_llama_server_health(
+        healthy = await bridge.check_llama_server_health(
             session.llama_server_url or settings.llama_server_base_url
         )
+        if not healthy and session.active_model_id and session.runtime_session_id:
+            try:
+                healthy = await bridge.check_remote_llama_health(
+                    access_token=token,
+                    runtime_session_id=session.runtime_session_id,
+                    runtime_endpoint=session.runtime_endpoint,
+                )
+            except Exception as exc:
+                logger.debug("Remote llama-server health fallback failed in start_runtime: %s", exc)
+                healthy = False
+        session.llama_server_healthy = healthy
 
         await ws_manager.broadcast_event(
             RuntimeMetricsEvent(
@@ -287,45 +331,83 @@ async def stop_runtime(
     bridge: ColabBridge = Depends(get_colab_bridge),
     ws_manager: WebSocketManager = Depends(get_ws_manager),
 ) -> RuntimeStopResponse:
-    session.runtime_state = "stopping"
-    ws_manager.cancel_session_approvals(session.session_id)
-    if session.runtime_session_id:
-        token = await ensure_valid_access_token(
-            session=session,
-            settings=settings,
-            store=store,
-        )
-        await bridge.stop_runtime(
-            access_token=token,
-            runtime_session_id=session.runtime_session_id,
-            runtime_endpoint=session.runtime_endpoint,
-        )
+    lock = _get_session_lifecycle_lock(store, session.session_id)
+    async with lock:
+        session.runtime_state = "stopping"
+        try:
+            await ws_manager.cancel_session_turn(session.session_id)
+            ws_manager.cancel_session_approvals(session.session_id)
+            runtime_sid = session.runtime_session_id
+            if runtime_sid:
+                try:
+                    token = await ensure_valid_access_token(
+                        session=session,
+                        settings=settings,
+                        store=store,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to refresh OAuth token before stopping runtime %s; using stored token: %s",
+                        runtime_sid,
+                        exc,
+                    )
+                    token = session.get_access_token()
 
-    session.runtime_session_id = None
-    session.runtime_state = "disconnected"
-    session.gpu = None
-    session.system_ram_total_gb = None
-    session.active_model_id = None
-    session.llama_server_healthy = False
-    session.warning_active = False
-    session.runtime_message = "Runtime unassigned cleanly"
-    return RuntimeStopResponse(
-        ok=True,
-        state="disconnected",
-        message="Runtime unassigned cleanly",
-    )
+                try:
+                    await bridge.stop_runtime(
+                        access_token=token,
+                        runtime_session_id=runtime_sid,
+                        runtime_endpoint=session.runtime_endpoint,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Non-fatal error stopping Colab runtime %s: %s",
+                        runtime_sid,
+                        exc,
+                    )
+        finally:
+            session.runtime_session_id = None
+            session.runtime_state = "disconnected"
+            session.gpu = None
+            session.system_ram_total_gb = None
+            session.active_model_id = None
+            session.llama_server_healthy = False
+            session.warning_active = False
+            session.runtime_message = "Runtime unassigned cleanly"
+        return RuntimeStopResponse(
+            ok=True,
+            state="disconnected",
+            message="Runtime unassigned cleanly",
+        )
 
 
 @router.get("/status", response_model=RuntimeStatusResponse)
 async def runtime_status(
     session: SessionData = Depends(require_authenticated_session),
     settings: Settings = Depends(get_settings),
+    store: SessionStore = Depends(get_session_store),
     bridge: ColabBridge = Depends(get_colab_bridge),
 ) -> RuntimeStatusResponse:
     if session.runtime_session_id and session.runtime_state in ("running", "warning_25m"):
-        session.llama_server_healthy = await bridge.check_llama_server_health(
+        healthy = await bridge.check_llama_server_health(
             session.llama_server_url or settings.llama_server_base_url
         )
+        if not healthy and session.active_model_id:
+            try:
+                token = await ensure_valid_access_token(
+                    session=session,
+                    settings=settings,
+                    store=store,
+                )
+                healthy = await bridge.check_remote_llama_health(
+                    access_token=token,
+                    runtime_session_id=session.runtime_session_id,
+                    runtime_endpoint=session.runtime_endpoint,
+                )
+            except Exception as exc:
+                logger.debug("Remote llama-server health fallback failed in runtime_status: %s", exc)
+                healthy = False
+        session.llama_server_healthy = healthy
     return _build_runtime_status(session, settings)
 
 
@@ -455,16 +537,20 @@ async def runtime_idle_signal(
     )
     broadcasted = 0
     for sess in targets:
-        if sess.runtime_state in ("running", "warning_25m", "starting"):
-            sess.runtime_state = "auto_closed"
-            sess.warning_active = False
-            sess.llama_server_healthy = False
-            sess.runtime_session_id = None
-            sess.system_ram_total_gb = None
-            sess.active_model_id = None
-            sess.runtime_message = (
-                payload.reason or "Runtime automatically unassigned after 30 minutes of inactivity."
-            )
-        ws_manager.cancel_session_approvals(sess.session_id)
+        lock = _get_session_lifecycle_lock(store, sess.session_id)
+        async with lock:
+            if sess.runtime_state in ("running", "warning_25m", "starting"):
+                sess.runtime_state = "auto_closed"
+                sess.warning_active = False
+                sess.llama_server_healthy = False
+                sess.runtime_session_id = None
+                sess.gpu = None
+                sess.system_ram_total_gb = None
+                sess.active_model_id = None
+                sess.runtime_message = (
+                    payload.reason or "Runtime automatically unassigned after 30 minutes of inactivity."
+                )
+            await ws_manager.cancel_session_turn(sess.session_id)
+            ws_manager.cancel_session_approvals(sess.session_id)
         broadcasted += await ws_manager.broadcast_event(close_event, session_id=sess.session_id)
     return IdleSignalAck(ok=True, broadcasted_clients=broadcasted)

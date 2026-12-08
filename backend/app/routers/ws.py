@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -26,7 +27,7 @@ from app.services.session_store import (
     extract_session_id_from_websocket,
     get_session_store,
 )
-from app.services.ws_manager import WebSocketManager, get_ws_manager
+from app.services.ws_manager import ApprovalCancelledError, WebSocketManager, get_ws_manager
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ async def agent_websocket(
         return
 
     await ws_manager.connect(session.session_id, websocket)
+    connection_id = uuid.uuid4().hex
     active_tasks: set[asyncio.Task[None]] = set()
 
     async def emit(event: BaseModel) -> None:
@@ -83,6 +85,7 @@ async def agent_websocket(
         future = ws_manager.create_approval_future(
             session.session_id,
             approval_request.request_id,
+            connection_id=connection_id,
         )
         try:
             await emit(approval_request)
@@ -93,6 +96,13 @@ async def agent_websocket(
                 approved=False,
                 reason="Tool approval request timed out after 300 seconds.",
             )
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if future.cancelled() and (task is None or task.cancelling() == 0):
+                raise ApprovalCancelledError(
+                    "Tool approval request was cancelled (runtime stopped or session state changed)."
+                ) from None
+            raise
         finally:
             ws_manager.cancel_approval(session.session_id, approval_request.request_id)
 
@@ -219,5 +229,5 @@ async def agent_websocket(
                 task.cancel()
         if active_tasks:
             await asyncio.gather(*list(active_tasks), return_exceptions=True)
-        ws_manager.cancel_session_approvals(session.session_id)
+        ws_manager.cancel_connection_approvals(session.session_id, connection_id)
         await ws_manager.disconnect(session.session_id, websocket)

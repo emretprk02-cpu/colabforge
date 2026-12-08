@@ -85,6 +85,42 @@ def _is_valid_watchdog_secret(secret: Optional[str]) -> bool:
     return not any(lowered.startswith(prefix) for prefix in _PLACEHOLDER_SECRET_PREFIXES)
 
 
+def _is_loopback_callback_url(url: str) -> bool:
+    if not url or not url.strip():
+        return False
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def _ipython_history_purge_lines(indent: str = "        ") -> list[str]:
+    """Generate Python lines that clear the current cell's source from IPython In/_ih history."""
+    return [
+        f"{indent}try:",
+        f"{indent}    _ns = globals()",
+        f"{indent}    for _hk in ('In', '_ih'):",
+        f"{indent}        _hv = _ns.get(_hk)",
+        f"{indent}        if isinstance(_hv, list) and _hv:",
+        f"{indent}            _hv[-1] = ''",
+        f"{indent}    _get_ip = _ns.get('get_ipython')",
+        f"{indent}    if callable(_get_ip):",
+        f"{indent}        _ip = _get_ip()",
+        f"{indent}        if _ip is not None:",
+        f"{indent}            for _hk in ('In', '_ih'):",
+        f"{indent}                _hv = getattr(_ip, 'user_ns', {{}}).get(_hk)",
+        f"{indent}                if isinstance(_hv, list) and _hv:",
+        f"{indent}                    _hv[-1] = ''",
+        f"{indent}            _hm = getattr(_ip, 'history_manager', None)",
+        f"{indent}            if _hm is not None:",
+        f"{indent}                for _ha in ('input_hist_parsed', 'input_hist_raw'):",
+        f"{indent}                    _hl = getattr(_hm, _ha, None)",
+        f"{indent}                    if isinstance(_hl, list) and _hl:",
+        f"{indent}                        _hl[-1] = ''",
+        f"{indent}except Exception:",
+        f"{indent}    pass",
+    ]
+
+
 def build_runtime_bootstrap_code(
     *,
     scripts: dict[str, bytes],
@@ -95,19 +131,23 @@ def build_runtime_bootstrap_code(
     Build a single atomic Python bootstrap script for Google Colab that:
       1. Creates /content/workspace, /content/models, and /content/runtime_scripts.
       2. Decodes and atomically writes each runtime script with 0755 permissions.
-      3. Spawns watchdog_daemon.py --spawn as an independent OS daemon with
-         WATCHDOG_SHARED_SECRET decoded via a 0600 temp file into subprocess env
-         (never CLI args or persistent IPython globals).
+      3. ALWAYS spawns watchdog_daemon.py --spawn --restart as an independent OS daemon,
+         passing --backend-url and WATCHDOG_SHARED_SECRET (via a 0600 temp file into
+         subprocess env, never CLI args) only when configured and non-loopback.
     """
     encoded_map = {
         name: base64.b64encode(content).decode("ascii")
         for name, content in scripts.items()
     }
     clean_callback = (backend_callback_url or "").strip().rstrip("/")
-    should_spawn_watchdog = bool(clean_callback and _is_valid_watchdog_secret(watchdog_secret))
+    attach_remote_callback = bool(
+        clean_callback
+        and not _is_loopback_callback_url(clean_callback)
+        and _is_valid_watchdog_secret(watchdog_secret)
+    )
     secret_b64 = (
         base64.b64encode(watchdog_secret.strip().encode("utf-8")).decode("ascii")
-        if should_spawn_watchdog and watchdog_secret is not None
+        if attach_remote_callback and watchdog_secret is not None
         else ""
     )
 
@@ -126,7 +166,7 @@ def build_runtime_bootstrap_code(
         "        os.replace(_tmp, _dst)",
     ]
 
-    if should_spawn_watchdog and secret_b64:
+    if attach_remote_callback and secret_b64:
         lines.extend(
             [
                 f"    _secret_b64 = {secret_b64!r}",
@@ -161,10 +201,28 @@ def build_runtime_bootstrap_code(
                 "        del _wd_env, _secret_b64",
                 "        if _secret_path and os.path.exists(_secret_path):",
                 "            os.unlink(_secret_path)",
+                *_ipython_history_purge_lines("        "),
             ]
         )
     else:
-        lines.append("    print('runtime_scripts bootstrapped successfully')")
+        lines.extend(
+            [
+                "    _wd_proc = subprocess.run(",
+                "        [",
+                "            sys.executable,",
+                "            '/content/runtime_scripts/watchdog_daemon.py',",
+                "            '--spawn',",
+                "            '--restart',",
+                "            '--json',",
+                "        ],",
+                "        capture_output=True,",
+                "        text=True,",
+                "    )",
+                "    if _wd_proc.stdout: sys.stdout.write(_wd_proc.stdout)",
+                "    if _wd_proc.stderr: sys.stderr.write(_wd_proc.stderr)",
+                "    if _wd_proc.returncode != 0: raise SystemExit(_wd_proc.returncode)",
+            ]
+        )
 
     lines.extend(
         [
@@ -1153,6 +1211,8 @@ class ColabBridge:
         runtime_endpoint: Optional[str] = None,
         _allow_cli_fallback: bool = True,
     ) -> ColabExecutionResult:
+        if not runtime_session_id or not isinstance(runtime_session_id, str):
+            raise ColabBridgeError("Active Colab runtime_session_id is missing or invalid.")
         validated_endpoint = self._validate_mcp_endpoint(runtime_endpoint)
         started = time.perf_counter()
 
@@ -1300,6 +1360,7 @@ class ColabBridge:
         persistent IPython globals), unlinked immediately after `subprocess.run`.
         """
         env_b64 = base64.b64encode(json.dumps(env_vars).encode("utf-8")).decode("ascii")
+        purge_lines = "\n".join(_ipython_history_purge_lines("        ")) + "\n" if env_vars else ""
         wrapped = (
             "def _colab_run_script():\n"
             "    import base64, json, os, subprocess, sys, tempfile\n"
@@ -1329,7 +1390,8 @@ class ColabBridge:
             "        del _env, _env_b64, _loaded_keys\n"
             "        if _sec_path and os.path.exists(_sec_path):\n"
             "            os.unlink(_sec_path)\n"
-            "try:\n"
+            + purge_lines
+            + "try:\n"
             "    _colab_run_script()\n"
             "finally:\n"
             "    del _colab_run_script\n"
@@ -1443,12 +1505,14 @@ class ColabBridge:
             backend_callback_url=backend_callback_url,
             watchdog_secret=watchdog_secret,
         )
+        has_watchdog_secret = bool(watchdog_secret and watchdog_secret.strip())
         return await self.execute_code(
             access_token=access_token,
             runtime_session_id=runtime_session_id,
             code=code,
             timeout_seconds=60,
             runtime_endpoint=runtime_endpoint,
+            _allow_cli_fallback=not has_watchdog_secret,
         )
 
     async def stop_runtime(
@@ -1458,6 +1522,8 @@ class ColabBridge:
         runtime_session_id: str,
         runtime_endpoint: Optional[str] = None,
     ) -> None:
+        if not runtime_session_id or not isinstance(runtime_session_id, str):
+            return
         unassign_code = (
             "try:\n"
             "    from google.colab import runtime\n"
@@ -1507,6 +1573,17 @@ class ColabBridge:
         except Exception:
             return False
 
+    @staticmethod
+    def _validate_loopback_host_port(host: str, port: int) -> tuple[str, int]:
+        cleaned = host.strip().lower().rstrip(".")
+        if cleaned not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError(f"Remote llama-server relay host must be loopback, got: {host!r}")
+        port_int = int(port)
+        if not (1 <= port_int <= 65535):
+            raise ValueError(f"Remote llama-server relay port out of range: {port!r}")
+        formatted_host = f"[{cleaned}]" if cleaned == "::1" else cleaned
+        return formatted_host, port_int
+
     async def check_remote_llama_health(
         self,
         *,
@@ -1517,7 +1594,8 @@ class ColabBridge:
         port: int = 8080,
     ) -> bool:
         """Verify remote Colab `127.0.0.1:8080/health` over Colab MCP when no local tunnel is present."""
-        health_url = f"http://{host}:{int(port)}/health"
+        safe_host, safe_port = self._validate_loopback_host_port(host, port)
+        health_url = f"http://{safe_host}:{safe_port}/health"
         code = (
             "import json, urllib.request\n"
             f"with urllib.request.urlopen({health_url!r}, timeout=5) as _r:\n"
@@ -1538,8 +1616,12 @@ class ColabBridge:
             for line in reversed(res.stdout.splitlines()):
                 stripped = line.strip()
                 if stripped.startswith("{") and stripped.endswith("}"):
-                    obj = json.loads(stripped)
-                    return int(obj.get("status", 0)) == 200
+                    try:
+                        obj = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict):
+                        return int(obj.get("status", 0)) == 200
             return False
         except Exception:
             return False
@@ -1556,10 +1638,11 @@ class ColabBridge:
         timeout_seconds: int = 120,
     ) -> dict[str, Any]:
         """Relay a `/v1/chat/completions` request to remote Colab `127.0.0.1:8080` over Colab MCP."""
+        safe_host, safe_port = self._validate_loopback_host_port(host, port)
         relay_payload = dict(payload)
         relay_payload["stream"] = False
         encoded_payload = base64.b64encode(json.dumps(relay_payload).encode("utf-8")).decode("ascii")
-        target_url = f"http://{host}:{int(port)}/v1/chat/completions"
+        target_url = f"http://{safe_host}:{safe_port}/v1/chat/completions"
         code = (
             "import base64, json, urllib.error, urllib.request\n"
             f"_raw = base64.b64decode({encoded_payload!r}.encode('ascii'))\n"
@@ -1585,7 +1668,10 @@ class ColabBridge:
         for line in reversed(res.stdout.splitlines()):
             stripped = line.strip()
             if stripped.startswith("{") and stripped.endswith("}"):
-                parsed = json.loads(stripped)
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
                 if isinstance(parsed, dict):
                     if not parsed.get("ok"):
                         raise ColabBridgeError(

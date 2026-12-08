@@ -1,16 +1,25 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
-import { computeS256CodeChallenge, generateRandomToken } from "../dist/src/crypto.js";
+import {
+  computeS256CodeChallenge,
+  encryptEnvelope,
+  generateRandomToken,
+} from "../dist/src/crypto.js";
 import {
   GOOGLE_AUTH_URL,
   GOOGLE_TOKEN_URL,
+  MAX_RATE_LIMIT_KEYS,
+  RATE_LIMIT_MAX_REQUESTS,
   REQUIRED_GOOGLE_SCOPES,
   handleRequest,
+  resetRateLimitCache,
 } from "../dist/src/index.js";
 import {
   MAX_WARM_CONSUMED_JTIS,
   detectStoreBackendKind,
   issueProxyStateToken,
+  redeemExchangeCodeToken,
   redeemProxyStateToken,
   resetWarmReplayCache,
 } from "../dist/src/store.js";
@@ -936,5 +945,320 @@ describe("Vercel Serverless Zero-DB Stateless AES-256-GCM Cold-Start Flow", () =
     assert.ok(redeemed);
     assert.equal(fullCache.size, MAX_WARM_CONSUMED_JTIS);
     assert.equal(fullCache.has("old-jti-0"), false);
+  });
+
+  it("hardens rate limiting (Vercel/Cloudflare client key, LRU recency, callback & exchange routes)", async () => {
+    resetRateLimitCache();
+    const t0 = 1_770_000_000_000;
+    const vercelEnv = {
+      GOOGLE_CLIENT_ID: "cid",
+      GOOGLE_CLIENT_SECRET: "csecret-at-least-16-bytes",
+      VERCEL_PROJECT_PRODUCTION_URL: "colab-agent-auth.vercel.app",
+    };
+
+    // 1. On Vercel, spoofed cf-connecting-ip + cf-ray are ignored in favor of x-vercel-forwarded-for / x-real-ip
+    for (let i = 0; i < RATE_LIMIT_MAX_REQUESTS; i += 1) {
+      const resp = await forwardToAuthProxy(
+        new Request("https://colab-agent-auth.vercel.app/api/auth/google/callback", {
+          headers: {
+            "x-vercel-forwarded-for": "203.0.113.10",
+            "cf-connecting-ip": `198.51.100.${i}`,
+            "cf-ray": "spoofed-ray",
+          },
+        }),
+        "/auth/google/callback",
+        { now: () => t0 + i },
+        vercelEnv
+      );
+      assert.equal(resp.status, 400);
+    }
+    const cbLimited = await forwardToAuthProxy(
+      new Request("https://colab-agent-auth.vercel.app/api/auth/google/callback", {
+        headers: {
+          "x-vercel-forwarded-for": "203.0.113.10",
+          "cf-connecting-ip": "198.51.100.250",
+          "cf-ray": "spoofed-ray",
+        },
+      }),
+      "/auth/google/callback",
+      { now: () => t0 + 100 },
+      vercelEnv
+    );
+    assert.equal(cbLimited.status, 429);
+    assert.equal(cbLimited.headers.get("retry-after"), "60");
+
+    // Different real Vercel IP is NOT rate-limited
+    const otherIpCb = await forwardToAuthProxy(
+      new Request("https://colab-agent-auth.vercel.app/api/auth/google/callback", {
+        headers: {
+          "x-real-ip": "203.0.113.11",
+          "cf-connecting-ip": "198.51.100.250",
+        },
+      }),
+      "/auth/google/callback",
+      { now: () => t0 + 101 },
+      vercelEnv
+    );
+    assert.equal(otherIpCb.status, 400);
+
+    // 2. /auth/exchange is also rate-limited
+    resetRateLimitCache();
+    const cfEnv = makeEnv();
+    for (let i = 0; i < RATE_LIMIT_MAX_REQUESTS; i += 1) {
+      const exResp = await handleRequest(
+        new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+          method: "POST",
+          headers: {
+            "cf-connecting-ip": "192.0.2.55",
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        }),
+        cfEnv,
+        { now: () => t0 + i }
+      );
+      assert.equal(exResp.status, 400);
+    }
+    const exLimited = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "POST",
+        headers: {
+          "cf-connecting-ip": "192.0.2.55",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      }),
+      cfEnv,
+      { now: () => t0 + 100 }
+    );
+    assert.equal(exLimited.status, 429);
+
+    // 3. Without CF-Ray or AUTH_STORE, cf-connecting-ip is NOT trusted
+    resetRateLimitCache();
+    const bareStatelessEnv = {
+      GOOGLE_CLIENT_ID: "cid",
+      GOOGLE_CLIENT_SECRET: "csecret-at-least-16-bytes",
+    };
+    for (let i = 0; i < RATE_LIMIT_MAX_REQUESTS; i += 1) {
+      await handleRequest(
+        new Request("https://auth.example.com/auth/exchange", {
+          method: "POST",
+          headers: {
+            "cf-connecting-ip": `198.51.100.${i}`,
+            "x-real-ip": "203.0.113.77",
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        }),
+        bareStatelessEnv,
+        { now: () => t0 + i }
+      );
+    }
+    const genericLimited = await handleRequest(
+      new Request("https://auth.example.com/auth/exchange", {
+        method: "POST",
+        headers: {
+          "cf-connecting-ip": "198.51.100.254",
+          "x-real-ip": "203.0.113.77",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      }),
+      bareStatelessEnv,
+      { now: () => t0 + 100 }
+    );
+    assert.equal(genericLimited.status, 429);
+
+    // 4. LRU recency refresh keeps active key from being evicted when capacity is full
+    resetRateLimitCache();
+    for (let i = 0; i < MAX_RATE_LIMIT_KEYS; i += 1) {
+      await handleRequest(
+        new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+          method: "POST",
+          headers: { "cf-connecting-ip": `10.0.${Math.floor(i / 250)}.${i % 250}` },
+          body: "{}",
+        }),
+        cfEnv,
+        { now: () => t0 }
+      );
+    }
+    // Hit ip-0 59 more times (total 60) -> moves ip-0 to MRU, while ip-1 stays LRU
+    for (let j = 1; j < RATE_LIMIT_MAX_REQUESTS; j += 1) {
+      const r = await handleRequest(
+        new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+          method: "POST",
+          headers: { "cf-connecting-ip": "10.0.0.0" },
+          body: "{}",
+        }),
+        cfEnv,
+        { now: () => t0 + j }
+      );
+      assert.equal(r.status, 400);
+    }
+    // Insert a brand-new key -> must evict 10.0.0.1 (LRU), NOT 10.0.0.0 (MRU)
+    await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "POST",
+        headers: { "cf-connecting-ip": "172.16.0.1" },
+        body: "{}",
+      }),
+      cfEnv,
+      { now: () => t0 + 100 }
+    );
+    // 10.0.0.0 must still have its 60-hit bucket and immediately return 429 on 61st hit
+    const mruPreserved = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "POST",
+        headers: { "cf-connecting-ip": "10.0.0.0" },
+        body: "{}",
+      }),
+      cfEnv,
+      { now: () => t0 + 101 }
+    );
+    assert.equal(mruPreserved.status, 429);
+    resetRateLimitCache();
+  });
+
+  it("enforces >= 16-byte fallback secret, fail-closed !jti, sanitized store errors, and strict vercel.json CSP", async () => {
+    resetRateLimitCache();
+    // 1. Short fallback GOOGLE_CLIENT_SECRET (< 16 bytes) rejected in pre-check AND store.ts
+    const shortSecretEnv = {
+      GOOGLE_CLIENT_ID: "cid",
+      GOOGLE_CLIENT_SECRET: "short-secret",
+    };
+    const verifier = generateRandomToken(48);
+    const challenge = await computeS256CodeChallenge(verifier);
+    const loginShortResp = await handleRequest(
+      new Request(
+        `https://auth.example.com/auth/login?redirect_uri=http%3A%2F%2Flocalhost%3A8000%2Fauth%2Fcallback&code_challenge=${challenge}`
+      ),
+      shortSecretEnv
+    );
+    assert.equal(loginShortResp.status, 503);
+    assert.equal((await loginShortResp.json()).error, "server_misconfigured");
+
+    const exchangeShortResp = await handleRequest(
+      new Request("https://auth.example.com/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: "v1.abc.def",
+          code_verifier: verifier,
+          redirect_uri: "http://localhost:8000/auth/callback",
+        }),
+      }),
+      shortSecretEnv
+    );
+    assert.equal(exchangeShortResp.status, 503);
+
+    await assert.rejects(
+      () =>
+        issueProxyStateToken(shortSecretEnv, {
+          redirect_uri: "http://localhost:8000/auth/callback",
+          code_challenge: challenge,
+        }),
+      /at least 16 bytes/
+    );
+
+    // 2. Missing jti in AES-256-GCM envelope MUST fail closed
+    const secret = "0123456789abcdef0123456789abcdef";
+    const statelessEnv = { AUTH_PROXY_ENCRYPTION_KEY: secret };
+    const t0 = 1_770_000_000_000;
+    const noJtiState = await encryptEnvelope(
+      {
+        redirect_uri: "http://localhost:8000/auth/callback",
+        code_challenge: challenge,
+        created_at: t0,
+        expires_at: t0 + 60_000,
+      },
+      secret,
+      "proxy_state"
+    );
+    assert.equal(
+      await redeemProxyStateToken(statelessEnv, noJtiState, {
+        nowMs: t0 + 1_000,
+        replayCache: new Map(),
+      }),
+      null
+    );
+
+    const noJtiExchange = await encryptEnvelope(
+      {
+        access_token: "ya29.tok",
+        expires_in: 3600,
+        token_type: "Bearer",
+        scope: "",
+        code_challenge: challenge,
+        redirect_uri: "http://localhost:8000/auth/callback",
+        created_at: t0,
+        expires_at: t0 + 60_000,
+      },
+      secret,
+      "exchange_code"
+    );
+    assert.equal(
+      await redeemExchangeCodeToken(statelessEnv, noJtiExchange, {
+        nowMs: t0 + 1_000,
+        replayCache: new Map(),
+      }),
+      null
+    );
+
+    // 3. Failing KV store returns sanitized 503 errorResponse with securityHeaders
+    const brokenStore = {
+      async get() {
+        throw new Error("SECRET_KV_INTERNAL_URL_LEAK");
+      },
+      async put() {
+        throw new Error("SECRET_KV_INTERNAL_URL_LEAK");
+      },
+      async delete() {
+        throw new Error("SECRET_KV_INTERNAL_URL_LEAK");
+      },
+    };
+    const brokenEnv = makeEnv({ AUTH_STORE: brokenStore });
+    const loginErr = await handleRequest(
+      new Request(
+        `https://auth.colab-agent.workers.dev/auth/login?redirect_uri=http%3A%2F%2Flocalhost%3A8000%2Fauth%2Fcallback&code_challenge=${challenge}`
+      ),
+      brokenEnv
+    );
+    assert.equal(loginErr.status, 503);
+    assert.equal(loginErr.headers.get("cache-control"), "no-store");
+    assert.equal(loginErr.headers.get("x-content-type-options"), "nosniff");
+    const loginErrBody = await loginErr.json();
+    assert.equal(loginErrBody.error, "auth_state_store_error");
+    assert.ok(!JSON.stringify(loginErrBody).includes("SECRET_KV_INTERNAL_URL_LEAK"));
+
+    const exErr = await handleRequest(
+      new Request("https://auth.colab-agent.workers.dev/auth/exchange", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          exchange_code: "some-code",
+          code_verifier: verifier,
+          redirect_uri: "http://localhost:8000/auth/callback",
+        }),
+      }),
+      brokenEnv
+    );
+    assert.equal(exErr.status, 503);
+    assert.equal(exErr.headers.get("cache-control"), "no-store");
+    assert.equal((await exErr.json()).error, "auth_state_store_error");
+
+    // 4. Static CSP in vercel.json includes strict directives
+    const vercelConfig = JSON.parse(
+      readFileSync(new URL("../vercel.json", import.meta.url), "utf8")
+    );
+    const rootHeaders = vercelConfig.headers.find((h) => h.source === "/(.*)").headers;
+    const csp = rootHeaders.find((h) => h.key === "Content-Security-Policy").value;
+    for (const directive of [
+      "script-src 'none'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'",
+    ]) {
+      assert.ok(csp.includes(directive), `CSP missing directive: ${directive}`);
+    }
   });
 });

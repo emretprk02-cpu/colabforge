@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { DiffEditor, type Monaco } from "@monaco-editor/react";
+import type { editor } from "monaco-editor";
 import { inferLanguageFromPath } from "@/lib/utils";
 
 interface MonacoDiffPaneProps {
@@ -196,19 +197,139 @@ function defineHighContrastTheme(monaco: Monaco) {
   });
 }
 
+function buildDiffModelPaths(targetPath: string): {
+  originalModelPath: string;
+  modifiedModelPath: string;
+} {
+  const segments = targetPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((part) => part.length > 0 && part !== ".")
+    .map((part) => encodeURIComponent(part));
+  const suffix = segments.length > 0 ? segments.join("/") : "untitled";
+  return {
+    originalModelPath: `colabforge://diff/original/${suffix}`,
+    modifiedModelPath: `colabforge://diff/modified/${suffix}`,
+  };
+}
+
+function disposeModelSafely(model: editor.ITextModel | null | undefined): void {
+  if (model && !model.isDisposed()) {
+    model.dispose();
+  }
+}
+
+interface MonacoDiffEditorViewProps {
+  retryKey: number;
+  language: string;
+  original: string;
+  modified: string;
+  originalModelPath: string;
+  modifiedModelPath: string;
+  options: editor.IDiffEditorConstructionOptions;
+  onReady: () => void;
+}
+
+function MonacoDiffEditorView({
+  retryKey,
+  language,
+  original,
+  modified,
+  originalModelPath,
+  modifiedModelPath,
+  options,
+  onReady,
+}: MonacoDiffEditorViewProps) {
+  const diffEditorRef = useRef<editor.IStandaloneDiffEditor | null>(null);
+  const trackedModelsRef = useRef<{
+    original: editor.ITextModel | null;
+    modified: editor.ITextModel | null;
+  }>({ original: null, modified: null });
+
+  // Dispose superseded models whenever targetPath changes while mounted
+  useEffect(() => {
+    const diffEditor = diffEditorRef.current;
+    if (!diffEditor) return;
+    const current = diffEditor.getModel();
+    const prev = trackedModelsRef.current;
+    if (prev.original && prev.original !== current?.original) {
+      disposeModelSafely(prev.original);
+    }
+    if (prev.modified && prev.modified !== current?.modified) {
+      disposeModelSafely(prev.modified);
+    }
+    trackedModelsRef.current = {
+      original: current?.original ?? null,
+      modified: current?.modified ?? null,
+    };
+  }, [originalModelPath, modifiedModelPath]);
+
+  // Reset the editor model before disposing ITextModels on unmount so 0 models leak
+  useEffect(() => {
+    return () => {
+      const diffEditor = diffEditorRef.current;
+      if (diffEditor) {
+        const current = diffEditor.getModel();
+        diffEditor.setModel(null);
+        disposeModelSafely(current?.original);
+        disposeModelSafely(current?.modified);
+        diffEditorRef.current = null;
+      }
+      disposeModelSafely(trackedModelsRef.current.original);
+      disposeModelSafely(trackedModelsRef.current.modified);
+      trackedModelsRef.current = { original: null, modified: null };
+    };
+  }, []);
+
+  return (
+    <DiffEditor
+      key={retryKey}
+      height="100%"
+      language={language}
+      original={original}
+      modified={modified}
+      originalModelPath={originalModelPath}
+      modifiedModelPath={modifiedModelPath}
+      theme="colab-agent-dark"
+      keepCurrentOriginalModel
+      keepCurrentModifiedModel
+      beforeMount={defineHighContrastTheme}
+      onMount={(diffEditor) => {
+        diffEditorRef.current = diffEditor;
+        const current = diffEditor.getModel();
+        trackedModelsRef.current = {
+          original: current?.original ?? null,
+          modified: current?.modified ?? null,
+        };
+        onReady();
+      }}
+      options={options}
+      loading={
+        <div className="flex h-full items-center justify-center bg-[#0b0d10] text-xs text-zinc-400">
+          Monaco Diff Editor yükleniyor...
+        </div>
+      }
+    />
+  );
+}
+
 export function MonacoDiffPane({
   original,
   modified,
   targetPath,
 }: MonacoDiffPaneProps) {
   const language = inferLanguageFromPath(targetPath);
+  const { originalModelPath, modifiedModelPath } = useMemo(
+    () => buildDiffModelPaths(targetPath),
+    [targetPath]
+  );
   const [monacoLoaded, setMonacoLoaded] = useState(false);
   const [useFallback, setUseFallback] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
-  const [retryHint, setRetryHint] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  const editorOptions = useMemo(
+  const editorOptions = useMemo<editor.IDiffEditorConstructionOptions>(
     () => ({
       readOnly: true,
       renderSideBySide: true,
@@ -245,16 +366,13 @@ export function MonacoDiffPane({
   );
 
   const handleRetryMonaco = () => {
-    if (hasWindowMonaco()) {
-      setMonacoLoaded(false);
-      setUseFallback(false);
-      setRetryHint(null);
-      setRetryKey((prev) => prev + 1);
+    if (!hasWindowMonaco()) {
       return;
     }
-    setRetryHint(
-      "Monaco CDN erişilemediğinden çevrimdışı fark görünümü aktif; bağlantı geri geldiğinde sayfayı yenileyebilirsiniz."
-    );
+    setMonacoLoaded(false);
+    setUseFallback(false);
+    setCopyError(null);
+    setRetryKey((prev) => prev + 1);
   };
 
   const handleCopyDiff = async () => {
@@ -267,10 +385,11 @@ export function MonacoDiffPane({
       .join("\n");
     try {
       await navigator.clipboard.writeText(formatted);
+      setCopyError(null);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      setRetryHint("Panoya kopyalama tarayıcı izni nedeniyle başarısız oldu.");
+      setCopyError("Panoya kopyalama tarayıcı izni nedeniyle başarısız oldu.");
     }
   };
 
@@ -284,7 +403,7 @@ export function MonacoDiffPane({
               Çevrimdışı fark görünümü aktif (Monaco CDN yüklenemedi)
             </span>
             <span className="text-[11px] text-zinc-400">
-              {retryHint ??
+              {copyError ??
                 "Yerel satır bazlı diff gösteriliyor; tüm değişiklikler eksiksiz incelenebilir."}
             </span>
           </div>
@@ -362,27 +481,19 @@ export function MonacoDiffPane({
   }
 
   return (
-    <DiffEditor
-      key={retryKey}
-      height="100%"
+    <MonacoDiffEditorView
+      retryKey={retryKey}
       language={language}
       original={original}
       modified={modified}
-      theme="colab-agent-dark"
-      keepCurrentOriginalModel
-      keepCurrentModifiedModel
-      beforeMount={defineHighContrastTheme}
-      onMount={() => {
+      originalModelPath={originalModelPath}
+      modifiedModelPath={modifiedModelPath}
+      options={editorOptions}
+      onReady={() => {
         setMonacoLoaded(true);
         setUseFallback(false);
-        setRetryHint(null);
+        setCopyError(null);
       }}
-      options={editorOptions}
-      loading={
-        <div className="flex h-full items-center justify-center bg-[#0b0d10] text-xs text-zinc-400">
-          Monaco Diff Editor yükleniyor...
-        </div>
-      }
     />
   );
 }

@@ -239,6 +239,7 @@ export function RightAgentPanel({
   const setActiveDiffId = useIdeStore((s) => s.setActiveDiffId);
 
   const [promptInput, setPromptInput] = useState("");
+  const [pendingPromptLock, setPendingPromptLock] = useState(false);
   const chatContainerRef = useRef<HTMLDivElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
@@ -252,6 +253,25 @@ export function RightAgentPanel({
     () => messages.some((m) => m.role === "assistant" && !m.done),
     [messages]
   );
+
+  const lastMessage = messages[messages.length - 1];
+
+  useEffect(() => {
+    if (!pendingPromptLock) return;
+    if (
+      isStreaming ||
+      lastMessage?.role === "assistant" ||
+      wsStatus !== "connected"
+    ) {
+      setPendingPromptLock(false);
+    }
+  }, [pendingPromptLock, isStreaming, lastMessage, wsStatus]);
+
+  useEffect(() => {
+    if (wsLastError) {
+      setPendingPromptLock(false);
+    }
+  }, [wsLastError]);
 
   const handleChatScroll = () => {
     const el = chatContainerRef.current;
@@ -272,11 +292,18 @@ export function RightAgentPanel({
 
   const handleSubmit = () => {
     const trimmed = promptInput.trim();
-    if (!trimmed || wsStatus !== "connected" || !selectedModelId || isStreaming) {
+    if (
+      !trimmed ||
+      wsStatus !== "connected" ||
+      !selectedModelId ||
+      isStreaming ||
+      pendingPromptLock
+    ) {
       return;
     }
     const sent = onSendPrompt(trimmed);
     if (sent) {
+      setPendingPromptLock(true);
       setPromptInput("");
     }
   };
@@ -570,13 +597,14 @@ export function RightAgentPanel({
               wsStatus !== "connected" ||
               promptInput.trim().length === 0 ||
               !selectedModelId ||
-              isStreaming
+              isStreaming ||
+              pendingPromptLock
             }
             aria-label="Mesajı gönder"
             title="Gönder"
             className="absolute bottom-2.5 right-2.5 flex h-7 w-7 items-center justify-center rounded-md bg-zinc-100 text-zinc-950 transition hover:bg-white disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-zinc-600"
           >
-            {isStreaming ? (
+            {isStreaming || pendingPromptLock ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <Send className="h-3.5 w-3.5" />

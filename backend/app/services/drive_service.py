@@ -117,31 +117,40 @@ async def ensure_valid_access_token(
     http_client: Optional[httpx.AsyncClient] = None,
     *,
     force_refresh: bool = False,
+    failed_token: Optional[str] = None,
 ) -> str:
     """Return decrypted access token, transparently refreshing via Central Auth Proxy if expired."""
     now = time.time()
+    current_token = session.get_access_token()
+    if failed_token is not None and current_token and current_token != failed_token:
+        return current_token
     if (
         not force_refresh
+        and failed_token is None
         and (
             session.token_expires_at is None
             or session.token_expires_at > (now + 60)
             or not session.get_refresh_token()
         )
     ):
-        return session.get_access_token()
+        return current_token
 
     lock = _get_session_refresh_lock(store, session.session_id)
     async with lock:
         now = time.time()
+        current_token = session.get_access_token()
+        if failed_token is not None and current_token and current_token != failed_token:
+            return current_token
         if (
             not force_refresh
+            and failed_token is None
             and (
                 session.token_expires_at is None
                 or session.token_expires_at > (now + 60)
                 or not session.get_refresh_token()
             )
         ):
-            return session.get_access_token()
+            return current_token
 
         return await _refresh_access_token(
             session=session,
@@ -350,43 +359,81 @@ class DriveService:
                             ),
                         )
 
+                media_bytes = b""
+                should_retry_auth = False
                 try:
-                    media_resp = await client.get(
+                    async with client.stream(
+                        "GET",
                         meta_url,
                         headers=headers,
                         params={"alt": "media"},
-                    )
+                    ) as media_resp:
+                        if media_resp.status_code == 401 and on_unauthorized is not None and not refreshed:
+                            refreshed = True
+                            current_token = await on_unauthorized()
+                            should_retry_auth = True
+                        else:
+                            if media_resp.status_code == 401:
+                                raise HTTPException(
+                                    status_code=status.HTTP_401_UNAUTHORIZED,
+                                    detail="Google Drive API rejected the access token while downloading notebook.",
+                                )
+                            if media_resp.status_code == 404:
+                                raise HTTPException(
+                                    status_code=status.HTTP_404_NOT_FOUND,
+                                    detail=f"Notebook content for '{safe_id}' was not found.",
+                                )
+                            if media_resp.status_code >= 400:
+                                err_bytes = await media_resp.aread()
+                                raise HTTPException(
+                                    status_code=status.HTTP_502_BAD_GATEWAY,
+                                    detail=(
+                                        f"Google Drive download error ({media_resp.status_code}): "
+                                        f"{err_bytes.decode('utf-8', errors='replace')[:300]}"
+                                    ),
+                                )
+
+                            raw_content_len = media_resp.headers.get("content-length")
+                            if (
+                                raw_content_len
+                                and raw_content_len.isdigit()
+                                and int(raw_content_len) > MAX_NOTEBOOK_BYTES
+                            ):
+                                raise HTTPException(
+                                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                                    detail=(
+                                        f"Notebook '{safe_id}' exceeds the 25 MB limit "
+                                        f"({int(raw_content_len) / (1024 * 1024):.1f} MB)."
+                                    ),
+                                )
+
+                            chunks: list[bytes] = []
+                            total_bytes = 0
+                            async for chunk in media_resp.aiter_bytes(chunk_size=65536):
+                                total_bytes += len(chunk)
+                                if total_bytes > MAX_NOTEBOOK_BYTES:
+                                    raise HTTPException(
+                                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                                        detail=(
+                                            f"Notebook '{safe_id}' exceeds the 25 MB limit "
+                                            f"(>{MAX_NOTEBOOK_BYTES // (1024 * 1024)} MB)."
+                                        ),
+                                    )
+                                chunks.append(chunk)
+                            media_bytes = b"".join(chunks)
                 except httpx.HTTPError as exc:
                     raise HTTPException(
                         status_code=status.HTTP_502_BAD_GATEWAY,
                         detail=f"Failed to download notebook from Google Drive: {exc}",
                     ) from exc
 
-                if media_resp.status_code == 401 and on_unauthorized is not None and not refreshed:
-                    refreshed = True
-                    current_token = await on_unauthorized()
+                if should_retry_auth:
                     continue
-
-                if media_resp.status_code == 401:
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail="Google Drive API rejected the access token while downloading notebook.",
-                    )
-                if media_resp.status_code == 404:
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail=f"Notebook content for '{safe_id}' was not found.",
-                    )
-                if media_resp.status_code >= 400:
-                    raise HTTPException(
-                        status_code=status.HTTP_502_BAD_GATEWAY,
-                        detail=f"Google Drive download error ({media_resp.status_code}): {media_resp.text[:300]}",
-                    )
                 break
 
         try:
-            raw_notebook = media_resp.json()
-        except (ValueError, json.JSONDecodeError) as exc:
+            raw_notebook = json.loads(media_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"File '{safe_id}' is not valid .ipynb JSON: {exc}",

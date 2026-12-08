@@ -171,15 +171,19 @@ function resolveKvStore(env: StoreEnvConfig, fetchFn: typeof fetch): AuthKVStore
   return null;
 }
 
+function assertMinimumSecretBytes(secret: string, envName: string): string {
+  if (new TextEncoder().encode(secret).length < 16) {
+    throw new Error(
+      `${envName} must be at least 16 bytes for stateless AES-256-GCM.`
+    );
+  }
+  return secret;
+}
+
 function resolveEncryptionSecret(env: StoreEnvConfig): string {
   const explicitKey = env.AUTH_PROXY_ENCRYPTION_KEY?.trim();
   if (explicitKey) {
-    if (new TextEncoder().encode(explicitKey).length < 16) {
-      throw new Error(
-        "AUTH_PROXY_ENCRYPTION_KEY must be at least 16 bytes for stateless AES-256-GCM."
-      );
-    }
-    return explicitKey;
+    return assertMinimumSecretBytes(explicitKey, "AUTH_PROXY_ENCRYPTION_KEY");
   }
   const secret = env.GOOGLE_CLIENT_SECRET?.trim() || "";
   if (!secret) {
@@ -187,7 +191,7 @@ function resolveEncryptionSecret(env: StoreEnvConfig): string {
       "Stateless AES-256-GCM store requires AUTH_PROXY_ENCRYPTION_KEY or GOOGLE_CLIENT_SECRET."
     );
   }
-  return secret;
+  return assertMinimumSecretBytes(secret, "GOOGLE_CLIENT_SECRET");
 }
 
 // -----------------------------------------------------------------------------
@@ -346,8 +350,12 @@ export async function redeemProxyStateToken(
     return null;
   }
 
+  if (typeof parsed.jti !== "string" || !parsed.jti.trim()) {
+    return null;
+  }
+
   const replayCache = opts.replayCache ?? defaultWarmConsumedJtis;
-  if (parsed.jti && !recordConsumedJti(replayCache, parsed.jti, parsed.expires_at, nowMs)) {
+  if (!recordConsumedJti(replayCache, parsed.jti, parsed.expires_at, nowMs)) {
     return null;
   }
   return parsed;
@@ -397,8 +405,12 @@ export async function redeemExchangeCodeToken(
     return null;
   }
 
+  if (typeof parsed.jti !== "string" || !parsed.jti.trim()) {
+    return null;
+  }
+
   const replayCache = opts.replayCache ?? defaultWarmConsumedJtis;
-  if (parsed.jti && !recordConsumedJti(replayCache, parsed.jti, parsed.expires_at, nowMs)) {
+  if (!recordConsumedJti(replayCache, parsed.jti, parsed.expires_at, nowMs)) {
     return null;
   }
   return parsed;

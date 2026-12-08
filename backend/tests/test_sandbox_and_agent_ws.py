@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any
 
 import httpx
@@ -508,3 +509,412 @@ async def test_ws_manager_close_session_connections_and_agent_edge_cases() -> No
     assert closed_count == 1
     assert dummy.closed_code == 4401
     assert fut.cancelled() is True
+
+
+@pytest.mark.asyncio
+async def test_ws_multi_tab_approval_isolation_cancelled_future_and_agent_resilience() -> None:
+    # 1) Closing tab-2 only cancels tab-2's approvals, NOT tab-1's live approval
+    mgr = WebSocketManager()
+    f_tab1 = mgr.create_approval_future("sess-multi", "apr-tab1", connection_id="conn-1")
+    f_tab2 = mgr.create_approval_future("sess-multi", "apr-tab2", connection_id="conn-2")
+    cancelled_count = mgr.cancel_connection_approvals("sess-multi", "conn-2")
+    assert cancelled_count == 1
+    assert f_tab2.cancelled() is True
+    assert not f_tab1.done()
+
+    # Tab-1's approval can still be resolved
+    assert (
+        mgr.resolve_approval(
+            "sess-multi",
+            ToolApprovalResponseEvent(request_id="apr-tab1", approved=True),
+        )
+        is True
+    )
+    assert (await f_tab1).approved is True
+
+    # 2) Cancelled approval future (while turn task is NOT cancelled) emits WsErrorEvent + AssistantMessageEvent(done=True)
+    settings = Settings(
+        llama_server_base_url="http://127.0.0.1:8080",
+        max_autonomous_turns=5,
+        cell_execution_timeout_seconds=30,
+    )
+
+    def tool_call_handler(request: httpx.Request) -> httpx.Response:
+        sse = _sse_stream_bytes(
+            [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "id": "call_unindexed_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_workspace_file",
+                                            "arguments": json.dumps({"path": "/content/drive/MyDrive/x.txt", "content": "hi"}),
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+
+    engine = AgentEngine(
+        settings=settings,
+        colab_bridge=ColabBridge(settings=settings),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(tool_call_handler)),
+    )
+    session = SessionData(
+        session_id="sess-cancel-fut",
+        user=UserProfile(id="u-cf", email="cf@example.com", name="CF"),
+        access_token="tok",
+        runtime_session_id="rt-cf",
+        runtime_state="running",
+    )
+    emitted: list[BaseModel] = []
+
+    async def emit(ev: BaseModel) -> None:
+        emitted.append(ev)
+
+    async def cancel_future_approval(req: ToolApprovalRequestEvent) -> ToolApprovalResponseEvent:
+        fut = mgr.create_approval_future(session.session_id, req.request_id, connection_id="c1")
+        fut.cancel()
+        return await asyncio.wait_for(fut, timeout=1.0)
+
+    await engine.run_prompt(
+        session=session,
+        prompt_event=UserPromptEvent(
+            prompt="Write drive file",
+            model_id="qwen2.5-coder-7b-q4_k_m",
+            thinking_mode=False,
+            autonomy_mode="autonomous",
+        ),
+        emit=emit,
+        request_approval=cancel_future_approval,
+    )
+    assert any(getattr(e, "type", "") == "error" and getattr(e, "code", "") == "approval_cancelled" for e in emitted)
+    assert getattr(emitted[-1], "type", "") == "assistant_message"
+    assert getattr(emitted[-1], "done", False) is True
+
+    # 3) Re-check session.runtime_session_id after await request_approval(...)
+    emitted.clear()
+
+    async def stop_runtime_during_approval(req: ToolApprovalRequestEvent) -> ToolApprovalResponseEvent:
+        session.runtime_session_id = None
+        return ToolApprovalResponseEvent(request_id=req.request_id, approved=True)
+
+    session.runtime_session_id = "rt-before-approval"
+    await engine._handle_file_tool(
+        session=session,
+        prompt_event=UserPromptEvent(
+            prompt="Write",
+            model_id="qwen2.5-coder-7b-q4_k_m",
+            thinking_mode=False,
+            autonomy_mode="autonomous",
+        ),
+        turn_id="turn-1",
+        tool_name="write_workspace_file",
+        args={"path": "/content/drive/MyDrive/x.txt", "content": "hi"},
+        timeout_seconds=10,
+        emit=emit,
+        request_approval=stop_runtime_during_approval,
+    )
+    assert any(getattr(e, "code", "") == "runtime_not_started" for e in emitted)
+
+    # 4) ConnectTimeout / RemoteProtocolError triggers relay fallback + distinct sequential indices for unindexed tool calls
+    relay_calls = {"n": 0}
+
+    def timeout_then_relay_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://127.0.0.1:8080/v1/chat/completions":
+            raise httpx.ConnectTimeout("local tunnel timed out")
+        if str(request.url) == "https://colaboratory.googleapis.com/mcp":
+            relay_calls["n"] += 1
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "stdout": json.dumps(
+                            {
+                                "ok": True,
+                                "data": {
+                                    "choices": [
+                                        {
+                                            "message": {
+                                                "content": "Relayed ok",
+                                                "tool_calls": [
+                                                    {"id": "c1", "function": {"name": "read_file", "arguments": "{}"}},
+                                                    {"id": "c2", "function": {"name": "read_file", "arguments": "{}"}},
+                                                ],
+                                            }
+                                        }
+                                    ]
+                                },
+                            }
+                        )
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    relay_client = httpx.AsyncClient(transport=httpx.MockTransport(timeout_then_relay_handler))
+    relay_engine = AgentEngine(
+        settings=settings,
+        colab_bridge=ColabBridge(settings=settings, http_client=relay_client),
+        http_client=relay_client,
+    )
+    session.runtime_session_id = "rt-relay"
+    stream_res = await relay_engine._stream_llama_turn(
+        session=session,
+        llama_server_url="http://127.0.0.1:8080",
+        model_id="qwen2.5-coder-7b-q4_k_m",
+        messages=[{"role": "user", "content": "hi"}],
+        turn_id="t-relay",
+        turn_count=1,
+        max_turns=5,
+        thinking_mode=False,
+        emit=emit,
+    )
+    assert relay_calls["n"] == 1
+    assert len(stream_res.tool_calls) == 2
+    assert [tc["id"] for tc in stream_res.tool_calls] == ["c1", "c2"]
+
+    # Also verify unindexed streaming SSE tool calls in the same chunk get distinct sequential indices
+    def unindexed_sse_handler(request: httpx.Request) -> httpx.Response:
+        sse = _sse_stream_bytes(
+            [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"id": "u1", "function": {"name": "read_file", "arguments": '{"path": "a"}'}},
+                                    {"id": "u2", "function": {"name": "delete_file", "arguments": '{"path": "b"}'}},
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+
+    unidx_engine = AgentEngine(
+        settings=settings,
+        colab_bridge=ColabBridge(settings=settings),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(unindexed_sse_handler)),
+    )
+    unidx_res = await unidx_engine._stream_llama_turn(
+        session=session,
+        llama_server_url="http://127.0.0.1:8080",
+        model_id="qwen2.5-coder-7b-q4_k_m",
+        messages=[{"role": "user", "content": "hi"}],
+        turn_id="t-unidx",
+        turn_count=1,
+        max_turns=5,
+        thinking_mode=False,
+        emit=emit,
+    )
+    assert [tc["id"] for tc in unidx_res.tool_calls] == ["u1", "u2"]
+    assert [tc["function"]["name"] for tc in unidx_res.tool_calls] == ["read_file", "delete_file"]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_clears_warning_and_touches_remote_activity_on_turn_one() -> None:
+    settings = Settings(
+        llama_server_base_url="http://127.0.0.1:8080",
+        max_autonomous_turns=5,
+        cell_execution_timeout_seconds=30,
+    )
+
+    def quick_reply_handler(request: httpx.Request) -> httpx.Response:
+        sse = _sse_stream_bytes(
+            [
+                {"choices": [{"delta": {"content": "Quick response under 60 seconds."}}]},
+            ]
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+
+    class TouchRecordingBridge(ColabBridge):
+        def __init__(self) -> None:
+            super().__init__(settings=settings)
+            self.touched: list[tuple[str, float]] = []
+            self.fail_next_touch = False
+
+        async def touch_activity_file(
+            self,
+            *,
+            access_token: str,
+            runtime_session_id: str,
+            timestamp: float,
+            runtime_endpoint: str | None = None,
+        ) -> None:
+            if self.fail_next_touch:
+                self.fail_next_touch = False
+                raise RuntimeError("transient mcp touch error")
+            self.touched.append((runtime_session_id, timestamp))
+
+    bridge = TouchRecordingBridge()
+    engine = AgentEngine(
+        settings=settings,
+        colab_bridge=bridge,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(quick_reply_handler)),
+    )
+    emitted: list[BaseModel] = []
+
+    async def emit(ev: BaseModel) -> None:
+        emitted.append(ev)
+
+    async def approve_all(req: ToolApprovalRequestEvent) -> ToolApprovalResponseEvent:
+        return ToolApprovalResponseEvent(request_id=req.request_id, approved=True)
+
+    # 1) Warning state + stale last_activity_ts: sub-60s prompt must clear warning_25m and touch Colab
+    stale_ts = time.time() - 1550.0
+    warn_session = SessionData(
+        session_id="sid-warn-stale",
+        user=UserProfile(id="u-w1", email="w1@example.com", name="W1"),
+        access_token="tok",
+        runtime_session_id="rt-warn-1",
+        runtime_state="warning_25m",
+        warning_active=True,
+        last_activity_ts=stale_ts,
+    )
+    await engine.run_prompt(
+        session=warn_session,
+        prompt_event=UserPromptEvent(
+            prompt="Hello after idle warning",
+            model_id="qwen2.5-coder-7b-q4_k_m",
+            thinking_mode=False,
+            autonomy_mode="autonomous",
+        ),
+        emit=emit,
+        request_approval=approve_all,
+    )
+    assert warn_session.warning_active is False
+    assert warn_session.runtime_state == "running"
+    assert warn_session.last_activity_ts > stale_ts
+    assert len(bridge.touched) == 1
+    assert bridge.touched[0][0] == "rt-warn-1"
+
+    # 2) Warning state even when last_activity_ts is recent (e.g. previous remote touch failed): still touches Colab
+    bridge.touched.clear()
+    warn_recent_session = SessionData(
+        session_id="sid-warn-recent",
+        user=UserProfile(id="u-w2", email="w2@example.com", name="W2"),
+        access_token="tok",
+        runtime_session_id="rt-warn-2",
+        runtime_state="warning_25m",
+        warning_active=True,
+        last_activity_ts=time.time() - 5.0,
+    )
+    await engine.run_prompt(
+        session=warn_recent_session,
+        prompt_event=UserPromptEvent(
+            prompt="Continue while warning active",
+            model_id="qwen2.5-coder-7b-q4_k_m",
+            thinking_mode=False,
+            autonomy_mode="autonomous",
+        ),
+        emit=emit,
+        request_approval=approve_all,
+    )
+    assert warn_recent_session.warning_active is False
+    assert warn_recent_session.runtime_state == "running"
+    assert len(bridge.touched) == 1
+    assert bridge.touched[0][0] == "rt-warn-2"
+
+    # 3) Running state with stale last_activity_ts >= 60s: sub-60s prompt must touch Colab on turn 1
+    bridge.touched.clear()
+    stale_running_session = SessionData(
+        session_id="sid-stale-running",
+        user=UserProfile(id="u-w3", email="w3@example.com", name="W3"),
+        access_token="tok",
+        runtime_session_id="rt-stale-run",
+        runtime_state="running",
+        warning_active=False,
+        last_activity_ts=time.time() - 90.0,
+    )
+    await engine.run_prompt(
+        session=stale_running_session,
+        prompt_event=UserPromptEvent(
+            prompt="Quick prompt after 90s",
+            model_id="qwen2.5-coder-7b-q4_k_m",
+            thinking_mode=False,
+            autonomy_mode="autonomous",
+        ),
+        emit=emit,
+        request_approval=approve_all,
+    )
+    assert len(bridge.touched) == 1
+    assert bridge.touched[0][0] == "rt-stale-run"
+
+    # 4) Running state with fresh last_activity_ts (< 60s) and no warning: does not redundantly touch Colab
+    bridge.touched.clear()
+    fresh_session = SessionData(
+        session_id="sid-fresh",
+        user=UserProfile(id="u-w4", email="w4@example.com", name="W4"),
+        access_token="tok",
+        runtime_session_id="rt-fresh",
+        runtime_state="running",
+        warning_active=False,
+        last_activity_ts=time.time() - 5.0,
+    )
+    await engine.run_prompt(
+        session=fresh_session,
+        prompt_event=UserPromptEvent(
+            prompt="Another quick prompt",
+            model_id="qwen2.5-coder-7b-q4_k_m",
+            thinking_mode=False,
+            autonomy_mode="autonomous",
+        ),
+        emit=emit,
+        request_approval=approve_all,
+    )
+    assert bridge.touched == []
+
+    # 5) End-to-end WS UserPromptEvent without heartbeat clears warning_25m and touches Colab
+    bridge.touched.clear()
+    ws_store = SessionStore()
+    ws_session = ws_store.create_session(
+        user=UserProfile(id="u-ws-warn", email="ws@example.com", name="WS"),
+        access_token="tok-ws",
+    )
+    ws_session.runtime_session_id = "rt-ws-warn"
+    ws_session.runtime_state = "warning_25m"
+    ws_session.warning_active = True
+    ws_session.last_activity_ts = time.time() - 1550.0
+
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: ws_store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    app.dependency_overrides[get_agent_engine] = lambda: engine
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", ws_session.session_id)
+
+    with client.websocket_connect("/ws/agent", headers={"origin": "http://localhost:3000"}) as ws:
+        ws.send_json(
+            {
+                "type": "user_prompt",
+                "prompt": "Prompt without heartbeat",
+                "model_id": "qwen2.5-coder-7b-q4_k_m",
+                "thinking_mode": False,
+                "autonomy_mode": "autonomous",
+            }
+        )
+        msg = ws.receive_json()
+        while msg.get("type") != "assistant_message" or not msg.get("done"):
+            msg = ws.receive_json()
+
+    assert ws_session.warning_active is False
+    assert ws_session.runtime_state == "running"
+    assert len(bridge.touched) == 1
+    assert bridge.touched[0][0] == "rt-ws-warn"
+

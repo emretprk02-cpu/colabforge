@@ -16,6 +16,15 @@ function Invoke-NativeSilent([string]$ExePath, [string[]]$ArgList) {
     }
 }
 
+function Invoke-NativeLogged([string]$ExePath, [string[]]$ArgList, [switch]$VerboseProgress) {
+    if ($VerboseProgress) {
+        & $ExePath @ArgList | Out-Host
+    } else {
+        & $ExePath @ArgList | Out-Null
+    }
+    return $LASTEXITCODE
+}
+
 function New-UrlSafeRandomSecret([int]$ByteLength = 36) {
     $bytes = New-Object byte[] $ByteLength
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -265,7 +274,8 @@ function Ensure-Python([string]$RootDir, [switch]$VerboseProgress) {
         Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath -UseBasicParsing
 
         $sig = Get-AuthenticodeSignature -LiteralPath $installerPath
-        if ($null -eq $sig -or $sig.Status -ne "Valid" -or $null -eq $sig.SignerCertificate -or ($sig.SignerCertificate.Subject.IndexOf("Python Software Foundation", [System.StringComparison]::OrdinalIgnoreCase) -lt 0)) {
+        $subject = if ($null -ne $sig -and $null -ne $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "" }
+        if ($null -eq $sig -or $sig.Status -ne "Valid" -or ($subject -inotmatch '(?:^|,\s*)CN=(?:"Python Software Foundation"|Python Software Foundation)(?:\s*,|$)')) {
             throw "Authenticode signature verification failed for Python installer ($installerFile)."
         }
 
@@ -301,15 +311,19 @@ function Ensure-Python([string]$RootDir, [switch]$VerboseProgress) {
 function Test-ValidNodeDirectory([string]$DirPath) {
     if ([string]::IsNullOrWhiteSpace($DirPath)) { return $false }
     $npmPath = Join-Path $DirPath "npm.cmd"
+    $npxPath = Join-Path $DirPath "npx.cmd"
     $nodePath = Join-Path $DirPath "node.exe"
     if (-not (Test-Path -LiteralPath $npmPath -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $npxPath -PathType Leaf)) { return $false }
     if (-not (Test-Path -LiteralPath $nodePath -PathType Leaf)) { return $false }
 
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $verRaw = (& $nodePath -v 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($verRaw)) {
+        $verLines = @(& $nodePath -v 2>$null)
+        $exitCode = $LASTEXITCODE
+        $verRaw = if ($verLines.Count -gt 0) { [string]$verLines[0] } else { "" }
+        if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($verRaw)) {
             return $false
         }
         $verTrim = $verRaw.Trim()
@@ -334,8 +348,17 @@ function Find-RealNode {
             $candidates.Add($cmd.Source)
         }
     }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $candidates.Add((Join-Path $env:USERPROFILE ".local\nodejs\npm.cmd"))
+    }
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         $candidates.Add((Join-Path $env:LOCALAPPDATA "Programs\nodejs\npm.cmd"))
+        $progRoot = Join-Path $env:LOCALAPPDATA "Programs"
+        if (Test-Path -LiteralPath $progRoot) {
+            foreach ($nd in @(Get-ChildItem -LiteralPath $progRoot -Directory -Filter "nodejs*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+                $candidates.Add((Join-Path $nd.FullName "npm.cmd"))
+            }
+        }
     }
     $candidates.Add("C:\Program Files\nodejs\npm.cmd")
 
@@ -343,8 +366,8 @@ function Find-RealNode {
         if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
             $dir = Split-Path -Parent $cand
             if (Test-ValidNodeDirectory -DirPath $dir) {
-                $pathEntries = $env:PATH -split ';'
-                if ($pathEntries -notcontains $dir) {
+                $pathEntries = @($env:PATH -split ';')
+                if ($pathEntries.Count -eq 0 -or $pathEntries[0] -ine $dir) {
                     $env:PATH = "$dir;$env:PATH"
                 }
                 return $cand
@@ -418,7 +441,14 @@ function Ensure-Node([switch]$VerboseProgress) {
         }
 
         if (Test-Path -LiteralPath $targetDir) {
-            Remove-Item -LiteralPath $targetDir -Recurse -Force -ErrorAction SilentlyContinue
+            try {
+                Remove-Item -LiteralPath $targetDir -Recurse -Force -ErrorAction Stop
+            } catch {
+                $targetDir = Join-Path $env:LOCALAPPDATA "Programs\nodejs-$nodeVersion"
+                if (Test-Path -LiteralPath $targetDir) {
+                    Remove-Item -LiteralPath $targetDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
         New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
         Get-ChildItem -LiteralPath $innerDir.FullName -Force | ForEach-Object {
@@ -451,8 +481,8 @@ function Ensure-ProjectDependencies([string]$RootDir, [switch]$VerboseProgress) 
         if ($VerboseProgress) {
             Write-Host "[ColabForge] Creating Python virtual environment (.venv)..." -ForegroundColor Cyan
         }
-        & $PythonExe -m venv $VenvDir
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
+        $venvExit = Invoke-NativeLogged -ExePath $PythonExe -ArgList @("-m", "venv", $VenvDir) -VerboseProgress:$VerboseProgress
+        if ($venvExit -ne 0 -or -not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
             throw "Failed to create Python virtual environment at $VenvDir."
         }
     }
@@ -467,8 +497,10 @@ function Ensure-ProjectDependencies([string]$RootDir, [switch]$VerboseProgress) 
         if ($VerboseProgress) {
             Write-Host "[ColabForge] Installing Python backend packages (first run may take 1-2 minutes)..." -ForegroundColor Cyan
         }
-        & $VenvPython -m pip install --disable-pip-version-check --prefer-binary --quiet -r $ReqPath
-        if ($LASTEXITCODE -ne 0) {
+        $pipExit = Invoke-NativeLogged -ExePath $VenvPython -ArgList @(
+            "-m", "pip", "install", "--disable-pip-version-check", "--prefer-binary", "--quiet", "-r", $ReqPath
+        ) -VerboseProgress:$VerboseProgress
+        if ($pipExit -ne 0) {
             throw "pip install failed for $ReqPath."
         }
     }
@@ -481,8 +513,8 @@ function Ensure-ProjectDependencies([string]$RootDir, [switch]$VerboseProgress) 
         }
         Push-Location -LiteralPath $WebDir
         try {
-            & $NpmCmd install --no-audit --no-fund
-            if ($LASTEXITCODE -ne 0) {
+            $npmExit = Invoke-NativeLogged -ExePath $NpmCmd -ArgList @("install", "--no-audit", "--no-fund") -VerboseProgress:$VerboseProgress
+            if ($npmExit -ne 0) {
                 throw "npm install failed in apps/web."
             }
         } finally {

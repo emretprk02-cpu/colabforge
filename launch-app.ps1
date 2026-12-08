@@ -402,16 +402,32 @@ try {
                 "--window-size=1440,920",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--disable-background-mode",
                 "--disable-features=msEdgeSidebarV2"
             ) `
             -PassThru
+        $windowSeen = $false
         for ($i = 0; $i -lt 20; $i++) {
             if (Test-HasVisibleAppProfileWindow -ProfileDir $ProfileDir) {
+                $windowSeen = $true
                 break
             }
             Start-Sleep -Milliseconds 500
         }
-        while (($null -ne $AppProc -and -not $AppProc.HasExited) -or (Test-HasVisibleAppProfileWindow -ProfileDir $ProfileDir)) {
+        $noWindowCount = 0
+        while ($true) {
+            $hasVisibleWindow = Test-HasVisibleAppProfileWindow -ProfileDir $ProfileDir
+            if ($hasVisibleWindow) {
+                $windowSeen = $true
+                $noWindowCount = 0
+            } elseif ($windowSeen) {
+                $noWindowCount++
+                if ($noWindowCount -ge 2) {
+                    break
+                }
+            } elseif ($null -eq $AppProc -or $AppProc.HasExited) {
+                break
+            }
             Start-Sleep -Seconds 2
         }
     } else {

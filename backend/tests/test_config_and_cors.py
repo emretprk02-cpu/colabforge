@@ -176,6 +176,42 @@ def test_origins_and_cookie_domain_strict_validation() -> None:
         "localhost:8000",
         "bad\ndomain",
         "bad domain",
+        "example.com; Path=/",
+        "example.com,evil.com",
     ):
         with pytest.raises(ValidationError):
             Settings(cookie_domain=bad_domain)
+
+    # Normalized lowercase hostname[:port] and query/fragment/whitespace/control char rejection
+    normalized = Settings(
+        auth_proxy_url="HTTPS://AUTH.COLAB-AGENT.WORKERS.DEV:8443/",
+        local_auth_callback_url="HTTP://LOCALHOST:8000/auth/callback",
+        frontend_origin="HTTP://LOCALHOST:3000/",
+        allowed_origins="HTTP://127.0.0.1:3000,TAURI://LOCALHOST",
+        cookie_domain="  EXAMPLE.COM  ",
+    )
+    assert normalized.auth_proxy_url == "https://auth.colab-agent.workers.dev:8443"
+    assert normalized.local_auth_callback_url == "http://localhost:8000/auth/callback"
+    assert normalized.frontend_origin == "http://localhost:3000"
+    assert normalized.allowed_origins == ["http://127.0.0.1:3000", "tauri://localhost"]
+    assert normalized.cookie_domain == "example.com"
+
+    for bad_proxy_url in (
+        "https://auth.example.com?foo=bar",
+        "https://auth.example.com#frag",
+        "https://auth.example.com?",
+        "https://auth.example.com#",
+        "https://auth.example.com/bad path",
+        "https://auth.example.com\n",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(auth_proxy_url=bad_proxy_url)
+
+    for bad_cb_url in (
+        "http://localhost:8000/auth/callback?x=1",
+        "http://localhost:8000/auth/callback#frag",
+        "http://localhost:8000/auth/callback?",
+        "http://localhost:8000/auth/callback\t",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(local_auth_callback_url=bad_cb_url)

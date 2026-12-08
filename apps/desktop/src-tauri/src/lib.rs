@@ -8,7 +8,12 @@ const DEFAULT_BACKEND_PORT: u16 = 8000;
 const HEALTH_TIMEOUT_SECS: u64 = 3;
 
 /// Public Centralized Auth Proxy URL (Zero Client Secrets: no OAuth secrets exist in this binary).
-/// Can be customized at compile time via `AUTH_PROXY_URL` environment variable.
+/// Can be customized at compile time via the `AUTH_PROXY_URL` environment variable
+/// (any valid `https://` origin without userinfo `@`, or loopback `http://` for local dev).
+/// `tauri.conf.json` keeps `frontendDist` at `http://localhost:3000` (Next.js `output: "standalone"`;
+/// switching to bundled static assets would require `output: "export"` and `frontendDist: "../web/out"`),
+/// and `app.security.csp` permits `https:` in `connect-src`/`form-action` so custom `AUTH_PROXY_URL`
+/// deployments work while keeping `'unsafe-eval'` isolated to `devCsp`.
 /// OAuth authentication completes via the web-proxy HTTP callback on localhost.
 const DEFAULT_AUTH_PROXY_URL: &str = "https://auth-proxy-steel.vercel.app";
 const AUTH_CALLBACK_MODE: &str = "web_proxy_callback";
@@ -33,10 +38,39 @@ pub struct DesktopMetadata {
     pub auth_callback_mode: String,
 }
 
+fn is_loopback_authority(authority: &str) -> bool {
+    let lower = authority.to_ascii_lowercase();
+    lower == "localhost"
+        || lower.starts_with("localhost:")
+        || lower == "127.0.0.1"
+        || lower.starts_with("127.0.0.1:")
+        || lower == "[::1]"
+        || lower.starts_with("[::1]:")
+}
+
+fn is_valid_auth_proxy_url(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let (is_http, rest) = if let Some(after) = candidate.strip_prefix("https://") {
+        (false, after)
+    } else if let Some(after) = candidate.strip_prefix("http://") {
+        (true, after)
+    } else {
+        return false;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    !is_http || is_loopback_authority(authority)
+}
+
 fn resolved_auth_proxy_url() -> String {
     let raw = option_env!("AUTH_PROXY_URL").unwrap_or(DEFAULT_AUTH_PROXY_URL);
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("https://") {
+    if is_valid_auth_proxy_url(trimmed) {
         trimmed.to_string()
     } else {
         DEFAULT_AUTH_PROXY_URL.to_string()
@@ -79,14 +113,17 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         if chunk_len == 0 {
             break;
         }
-        if rest.len() < chunk_len + 2 {
+        let chunk_with_crlf = chunk_len
+            .checked_add(2)
+            .ok_or_else(|| "Malformed chunked response: chunk length overflow".to_string())?;
+        if rest.len() < chunk_with_crlf {
             return Err("Malformed chunked response: truncated chunk payload".to_string());
         }
         out.extend_from_slice(&rest[..chunk_len]);
-        if &rest[chunk_len..chunk_len + 2] != b"\r\n" {
+        if &rest[chunk_len..chunk_with_crlf] != b"\r\n" {
             return Err("Malformed chunked response: missing chunk terminator".to_string());
         }
-        rest = &rest[chunk_len + 2..];
+        rest = &rest[chunk_with_crlf..];
     }
 
     Ok(out)
