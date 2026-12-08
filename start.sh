@@ -32,6 +32,7 @@ USE_DOCKER=0
 SKIP_INSTALL=0
 BACKEND_PORT=8000
 WEB_PORT=3000
+WEB_PORT_EXPLICIT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -53,10 +54,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     --web-port)
       WEB_PORT="${2:?Missing value for --web-port}"
+      WEB_PORT_EXPLICIT=1
       shift 2
       ;;
     --web-port=*)
       WEB_PORT="${1#*=}"
+      WEB_PORT_EXPLICIT=1
       shift
       ;;
     -h|--help)
@@ -83,7 +86,7 @@ validate_port() {
 validate_port "--backend-port" "${BACKEND_PORT}" BACKEND_PORT
 validate_port "--web-port" "${WEB_PORT}" WEB_PORT
 
-if [[ "${BACKEND_PORT}" -eq "${WEB_PORT}" ]]; then
+if [[ "${WEB_PORT_EXPLICIT}" -eq 1 && "${BACKEND_PORT}" -eq "${WEB_PORT}" ]]; then
   echo "[colab-agent-ide] ERROR: --backend-port and --web-port must be different." >&2
   exit 1
 fi
@@ -307,15 +310,69 @@ load_dotenv() {
 check_port_free() {
   local port="$1"
   "${PYTHON_BIN}" - "$port" <<'PY'
-import socket, sys
+import errno, socket, sys
 port = int(sys.argv[1])
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
-    s.bind(("127.0.0.1", port))
-except OSError:
-    sys.exit(1)
-finally:
-    s.close()
+
+def _probe_busy(family, host, v6only=False):
+    c = None
+    b = None
+    try:
+        c = socket.socket(family, socket.SOCK_STREAM)
+        c.settimeout(0.15)
+        if c.connect_ex((host, port)) == 0:
+            return True
+    except OSError:
+        pass
+    finally:
+        if c is not None:
+            c.close()
+    try:
+        b = socket.socket(family, socket.SOCK_STREAM)
+        if v6only and hasattr(socket, "IPV6_V6ONLY"):
+            b.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        b.bind((host, port))
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+            return False
+        return True
+    finally:
+        if b is not None:
+            b.close()
+
+busy = _probe_busy(socket.AF_INET, "127.0.0.1")
+if not busy and getattr(socket, "has_ipv6", False):
+    busy = _probe_busy(socket.AF_INET6, "::1", v6only=True)
+sys.exit(1 if busy else 0)
+PY
+}
+
+find_free_web_port() {
+  local exclude_port="${1:-8000}"
+  local p=""
+  for p in $(seq 3000 3100); do
+    if [[ "${p}" -eq "${exclude_port}" ]]; then
+      continue
+    fi
+    if check_port_free "${p}"; then
+      printf '%s\n' "${p}"
+      return 0
+    fi
+  done
+  "${PYTHON_BIN}" - "${exclude_port}" <<'PY'
+import socket, sys
+exclude = int(sys.argv[1])
+for _ in range(20):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    finally:
+        s.close()
+    if port != exclude:
+        print(port)
+        sys.exit(0)
+sys.exit(1)
 PY
 }
 
@@ -342,6 +399,33 @@ load_dotenv "${ROOT_ENV}"
 if [[ -z "${AUTH_PROXY_URL:-}" || "${AUTH_PROXY_URL}" == "https://auth.colab-agent.workers.dev" ]]; then
   export AUTH_PROXY_URL="https://auth-proxy-steel.vercel.app"
 fi
+
+# 2. Verify backend port and auto-select a free Web UI port unless explicitly overridden
+if ! check_port_free "${BACKEND_PORT}"; then
+  log_warn "Port ${BACKEND_PORT} is already in use on 127.0.0.1. Stop the conflicting process or rerun with: ./start.sh --backend-port 8001 --web-port ${WEB_PORT}"
+  exit 1
+fi
+if [[ "${WEB_PORT_EXPLICIT}" -eq 1 ]]; then
+  if [[ "${BACKEND_PORT}" -eq "${WEB_PORT}" ]]; then
+    echo "[colab-agent-ide] ERROR: --backend-port and --web-port must be different." >&2
+    exit 1
+  fi
+  if ! check_port_free "${WEB_PORT}"; then
+    log_warn "Port ${WEB_PORT} is already in use on 127.0.0.1. Stop the conflicting process or rerun with: ./start.sh --backend-port ${BACKEND_PORT} --web-port 3001"
+    exit 1
+  fi
+else
+  if [[ "${WEB_PORT}" -eq "${BACKEND_PORT}" ]] || ! check_port_free "${WEB_PORT}"; then
+    REQUESTED_WEB_PORT="${WEB_PORT}"
+    WEB_PORT="$(find_free_web_port "${BACKEND_PORT}" || true)"
+    if [[ -z "${WEB_PORT}" ]]; then
+      echo "[colab-agent-ide] ERROR: No free TCP port could be allocated for the ColabForge UI." >&2
+      exit 1
+    fi
+    log_info "Port ${REQUESTED_WEB_PORT} is already in use; automatically using free Web UI port ${WEB_PORT}."
+  fi
+fi
+
 export NEXT_PUBLIC_API_URL="http://localhost:${BACKEND_PORT}"
 export NEXT_PUBLIC_WS_URL="ws://localhost:${BACKEND_PORT}/ws/agent"
 export LOCAL_AUTH_CALLBACK_URL="http://localhost:${BACKEND_PORT}/auth/callback"
@@ -369,16 +453,6 @@ print(",".join(items))
 PY
 )"
 export ALLOWED_ORIGINS
-
-# 2. Verify port availability
-if ! check_port_free "${BACKEND_PORT}"; then
-  log_warn "Port ${BACKEND_PORT} is already in use on 127.0.0.1. Stop the conflicting process or rerun with: ./start.sh --backend-port 8001 --web-port ${WEB_PORT}"
-  exit 1
-fi
-if ! check_port_free "${WEB_PORT}"; then
-  log_warn "Port ${WEB_PORT} is already in use on 127.0.0.1. Stop the conflicting process or rerun with: ./start.sh --backend-port ${BACKEND_PORT} --web-port 3001"
-  exit 1
-fi
 
 # 3. Verify Node.js >= 18.18 toolchain
 if ! check_node_version; then

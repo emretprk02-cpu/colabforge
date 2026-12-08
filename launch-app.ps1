@@ -29,6 +29,15 @@ if (-not (Test-Path -LiteralPath $BootstrapScript -PathType Leaf)) {
 Unblock-ProjectFiles -RootDir $RootDir
 
 function Test-PortInUse([int]$Port) {
+    try {
+        $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        foreach ($ep in @($listeners)) {
+            if ($null -ne $ep -and $ep.Port -eq $Port) {
+                return $true
+            }
+        }
+    } catch {
+    }
     $listener = $null
     try {
         $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
@@ -41,6 +50,34 @@ function Test-PortInUse([int]$Port) {
             try { $listener.Stop() } catch { }
         }
     }
+}
+
+function Find-FreeWebPort([int]$StartPort = 3000, [int]$EndPort = 3100, [int]$ExcludePort = 8000) {
+    for ($p = $StartPort; $p -le $EndPort; $p++) {
+        if ($p -eq $ExcludePort) { continue }
+        if (-not (Test-PortInUse -Port $p)) {
+            return $p
+        }
+    }
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        $ephemeral = $null
+        $chosen = $null
+        try {
+            $ephemeral = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $ephemeral.Start()
+            $chosen = ([System.Net.IPEndPoint]$ephemeral.LocalEndpoint).Port
+        } catch {
+            $chosen = $null
+        } finally {
+            if ($null -ne $ephemeral) {
+                try { $ephemeral.Stop() } catch { }
+            }
+        }
+        if ($null -ne $chosen -and $chosen -ne $ExcludePort -and -not (Test-PortInUse -Port $chosen)) {
+            return [int]$chosen
+        }
+    }
+    throw "No free TCP port could be allocated for the ColabForge UI."
 }
 
 function Test-BackendHealthy([int]$Port) {
@@ -244,8 +281,9 @@ try {
             $env:AUTH_PROXY_URL = "https://auth-proxy-steel.vercel.app"
         }
 
-        foreach ($candidatePort in 3000..3010) {
-            if (Test-FrontendHealthy -Port $candidatePort) {
+        foreach ($candidatePort in 3000..3050) {
+            if ($candidatePort -eq $BackendPort) { continue }
+            if ((Test-PortInUse -Port $candidatePort) -and (Test-FrontendHealthy -Port $candidatePort)) {
                 $WebPort = $candidatePort
                 break
             }
@@ -272,13 +310,7 @@ try {
             }
 
             if ($null -eq $WebPort) {
-                foreach ($p in 3000..3010) {
-                    if (-not (Test-PortInUse -Port $p)) {
-                        $WebPort = $p
-                        break
-                    }
-                }
-                if ($null -eq $WebPort) { throw "No free port found between 3000 and 3010." }
+                $WebPort = Find-FreeWebPort -StartPort 3000 -EndPort 3100 -ExcludePort $BackendPort
             }
 
             $env:LOCAL_AUTH_CALLBACK_URL = "http://127.0.0.1:$BackendPort/auth/callback"
@@ -332,16 +364,10 @@ try {
         # 4. Start Next.js frontend silently if not already serving ColabForge
         if (-not $FrontendHealthy) {
             if ($null -eq $WebPort) {
-                foreach ($p in 3000..3010) {
-                    if (-not (Test-PortInUse -Port $p)) {
-                        $WebPort = $p
-                        break
-                    }
-                }
-                if ($null -eq $WebPort) { throw "No free port found between 3000 and 3010." }
+                $WebPort = Find-FreeWebPort -StartPort 3000 -EndPort 3100 -ExcludePort $BackendPort
             }
 
-            if ($BackendHealthy -and ($WebPort -ne 3000)) {
+            if ($BackendHealthy) {
                 $targetOrigin = "http://127.0.0.1:$WebPort"
                 $corsAllowed = Test-BackendAllowsOrigin -Port $BackendPort -Origin $targetOrigin
                 if (-not $corsAllowed) {

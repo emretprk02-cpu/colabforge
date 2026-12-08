@@ -130,6 +130,15 @@ function Import-DotEnv([string]$FilePath) {
 }
 
 function Test-PortInUse([int]$Port) {
+    try {
+        $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        foreach ($ep in @($listeners)) {
+            if ($null -ne $ep -and $ep.Port -eq $Port) {
+                return $true
+            }
+        }
+    } catch {
+    }
     $listener = $null
     try {
         $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
@@ -142,6 +151,34 @@ function Test-PortInUse([int]$Port) {
             try { $listener.Stop() } catch { }
         }
     }
+}
+
+function Find-FreeWebPort([int]$StartPort = 3000, [int]$EndPort = 3100, [int]$ExcludePort = 8000) {
+    for ($p = $StartPort; $p -le $EndPort; $p++) {
+        if ($p -eq $ExcludePort) { continue }
+        if (-not (Test-PortInUse -Port $p)) {
+            return $p
+        }
+    }
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        $ephemeral = $null
+        $chosen = $null
+        try {
+            $ephemeral = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $ephemeral.Start()
+            $chosen = ([System.Net.IPEndPoint]$ephemeral.LocalEndpoint).Port
+        } catch {
+            $chosen = $null
+        } finally {
+            if ($null -ne $ephemeral) {
+                try { $ephemeral.Stop() } catch { }
+            }
+        }
+        if ($null -ne $chosen -and $chosen -ne $ExcludePort -and -not (Test-PortInUse -Port $chosen)) {
+            return [int]$chosen
+        }
+    }
+    throw "No free TCP port could be allocated for the ColabForge UI."
 }
 
 function Test-ValidPythonExe([string]$ExePath) {
@@ -327,6 +364,29 @@ Import-DotEnv $RootEnv
 if (-not $env:AUTH_PROXY_URL -or $env:AUTH_PROXY_URL -eq "https://auth.colab-agent.workers.dev") {
     $env:AUTH_PROXY_URL = $script:DEFAULT_AUTH_PROXY_URL
 }
+
+# 3. Verify backend port and auto-select a free Web UI port unless explicitly overridden
+$webPortExplicit = $PSBoundParameters.ContainsKey("WebPort")
+if (Test-PortInUse -Port $BackendPort) {
+    Write-Warn "Port $BackendPort is already in use on 127.0.0.1. Stop the conflicting process or rerun with: .\start.ps1 -BackendPort 8001 -WebPort $WebPort"
+    throw "Cannot start FastAPI backend because port $BackendPort is already occupied."
+}
+if ($webPortExplicit) {
+    if ($BackendPort -eq $WebPort) {
+        throw "BackendPort ($BackendPort) and WebPort ($WebPort) must be different."
+    }
+    if (Test-PortInUse -Port $WebPort) {
+        Write-Warn "Port $WebPort is already in use on 127.0.0.1. Stop the conflicting process or rerun with: .\start.ps1 -BackendPort $BackendPort -WebPort 3001"
+        throw "Cannot start Next.js frontend because port $WebPort is already occupied."
+    }
+} else {
+    if (($WebPort -eq $BackendPort) -or (Test-PortInUse -Port $WebPort)) {
+        $requestedWebPort = $WebPort
+        $WebPort = Find-FreeWebPort -StartPort 3000 -EndPort 3100 -ExcludePort $BackendPort
+        Write-Info "Port $requestedWebPort is already in use; automatically using free Web UI port $WebPort."
+    }
+}
+
 $env:NEXT_PUBLIC_API_URL = "http://localhost:$BackendPort"
 $env:NEXT_PUBLIC_WS_URL = "ws://localhost:$BackendPort/ws/agent"
 $env:LOCAL_AUTH_CALLBACK_URL = "http://localhost:$BackendPort/auth/callback"
@@ -353,19 +413,6 @@ foreach ($reqOrigin in $requiredOrigins) {
     }
 }
 $env:ALLOWED_ORIGINS = ($originList -join ",")
-
-# 3. Verify port availability before launching services
-if ($BackendPort -eq $WebPort) {
-    throw "BackendPort ($BackendPort) and WebPort ($WebPort) must be different."
-}
-if (Test-PortInUse -Port $BackendPort) {
-    Write-Warn "Port $BackendPort is already in use on 127.0.0.1. Stop the conflicting process or rerun with: .\start.ps1 -BackendPort 8001 -WebPort $WebPort"
-    throw "Cannot start FastAPI backend because port $BackendPort is already occupied."
-}
-if (Test-PortInUse -Port $WebPort) {
-    Write-Warn "Port $WebPort is already in use on 127.0.0.1. Stop the conflicting process or rerun with: .\start.ps1 -BackendPort $BackendPort -WebPort 3001"
-    throw "Cannot start Next.js frontend because port $WebPort is already occupied."
-}
 
 # 4. Verify Python >= 3.11 (excluding WindowsApps stub) & Node >= 18.18
 $PythonExe = Find-ValidPythonExe

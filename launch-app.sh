@@ -224,16 +224,69 @@ fi
 port_in_use() {
     local port="$1"
     "$PYTHON_BIN" - "$port" <<'PYEOF'
-import socket, sys
+import errno, socket, sys
 port = int(sys.argv[1])
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
-    s.bind(("127.0.0.1", port))
-    sys.exit(1)
-except OSError:
-    sys.exit(0)
-finally:
-    s.close()
+
+def _probe(family, host, v6only=False):
+    c = None
+    b = None
+    try:
+        c = socket.socket(family, socket.SOCK_STREAM)
+        c.settimeout(0.15)
+        if c.connect_ex((host, port)) == 0:
+            return True
+    except OSError:
+        pass
+    finally:
+        if c is not None:
+            c.close()
+    try:
+        b = socket.socket(family, socket.SOCK_STREAM)
+        if v6only and hasattr(socket, "IPV6_V6ONLY"):
+            b.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        b.bind((host, port))
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+            return False
+        return True
+    finally:
+        if b is not None:
+            b.close()
+
+busy = _probe(socket.AF_INET, "127.0.0.1")
+if not busy and getattr(socket, "has_ipv6", False):
+    busy = _probe(socket.AF_INET6, "::1", v6only=True)
+sys.exit(0 if busy else 1)
+PYEOF
+}
+
+find_free_web_port() {
+    local exclude_port="${1:-8000}"
+    local p
+    for p in $(seq 3000 3100); do
+        if [ "$p" -eq "$exclude_port" ]; then
+            continue
+        fi
+        if ! port_in_use "$p"; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    "$PYTHON_BIN" - "$exclude_port" <<'PYEOF'
+import socket, sys
+exclude = int(sys.argv[1])
+for _ in range(20):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    finally:
+        s.close()
+    if port != exclude:
+        print(port)
+        sys.exit(0)
+sys.exit(1)
 PYEOF
 }
 
@@ -269,8 +322,11 @@ PYEOF
 BACKEND_PORT=8000
 WEB_PORT=""
 
-for p in 3000 3001 3002 3003 3004 3005 3006 3007 3008 3009 3010; do
-    if frontend_healthy "$p"; then
+for p in $(seq 3000 3050); do
+    if [ "$p" -eq "$BACKEND_PORT" ]; then
+        continue
+    fi
+    if port_in_use "$p" && frontend_healthy "$p"; then
         WEB_PORT="$p"
         break
     fi
@@ -330,14 +386,9 @@ if [ "$BACKEND_HEALTHY" -eq 0 ] || [ "$FRONTEND_HEALTHY" -eq 0 ]; then
 fi
 
 if [ -z "$WEB_PORT" ]; then
-    for p in 3000 3001 3002 3003 3004 3005 3006 3007 3008 3009 3010; do
-        if ! port_in_use "$p"; then
-            WEB_PORT="$p"
-            break
-        fi
-    done
+    WEB_PORT="$(find_free_web_port "$BACKEND_PORT" || true)"
     if [ -z "$WEB_PORT" ]; then
-        echo "[ColabForge] ERROR: No free port found between 3000 and 3010." >&2
+        echo "[ColabForge] ERROR: No free TCP port could be allocated for the ColabForge UI." >&2
         exit 1
     fi
 fi
