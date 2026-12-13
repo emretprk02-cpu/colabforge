@@ -742,3 +742,283 @@ def test_provision_llama_server_skips_nightly_tag_and_cudart_archive(tmp_path, m
     assert bin_path.endswith("llama-server")
     assert (tmp_path / "bin" / "llama-server").is_file()
     assert (tmp_path / "bin" / "libllama.so.0").exists()
+
+
+def _make_tar_gz(entries: dict[str, bytes], symlinks: dict[str, str] | None = None) -> bytes:
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in entries.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(data))
+        for link_name, target_name in (symlinks or {}).items():
+            sym = tarfile.TarInfo(link_name)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = target_name
+            tf.addfile(sym)
+    return buf.getvalue()
+
+
+def test_provision_llama_server_matches_driver_cuda_extracts_cudart_and_repairs_bin(
+    tmp_path, monkeypatch
+) -> None:
+    import io
+    import runtime_scripts.start_llama_server as sls
+
+    monkeypatch.setattr(sls.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sls.platform, "machine", lambda: "x86_64")
+
+    def fake_nvidia_smi_run(cmd, **_kwargs):  # type: ignore[no-untyped-def]
+        class Proc:
+            returncode = 0
+            stdout = "NVIDIA-SMI 560.35.03  Driver Version: 560.35.03  CUDA Version: 12.6\n"
+            stderr = ""
+
+        assert cmd == ["nvidia-smi"]
+        return Proc()
+
+    monkeypatch.setattr(sls.subprocess, "run", fake_nvidia_smi_run)
+    assert sls._detect_driver_cuda_version() == (12, 6)
+
+    llama_tar = _make_tar_gz(
+        {
+            "build/bin/llama-server": b"#!/bin/sh\necho ok\n",
+            "build/bin/libggml-cuda.so": b"\x7fELF",
+        }
+    )
+    cudart_tar = _make_tar_gz(
+        {"build/bin/libcudart.so.12.8.90": b"\x7fELF"},
+        symlinks={"build/bin/libcudart.so.12": "libcudart.so.12.8.90"},
+    )
+
+    releases_payload = [
+        {
+            "tag_name": "b13171",
+            "assets": [
+                {
+                    "name": "llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                },
+                {
+                    "name": "cudart-llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/cudart-llama-b13171-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                },
+                {
+                    "name": "llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                },
+                {
+                    "name": "cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                },
+                {
+                    "name": "llama-b13171-bin-ubuntu-x64.tar.gz",
+                    "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-ubuntu-x64.tar.gz",
+                },
+            ],
+        }
+    ]
+
+    downloaded_urls: list[str] = []
+
+    class _Resp:
+        def __init__(self, raw: bytes) -> None:
+            self._bio = io.BytesIO(raw)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self) -> "_Resp":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    class _Opener:
+        def open(self, req, timeout: float = 30.0) -> _Resp:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            downloaded_urls.append(url)
+            if "api.github.com" in url:
+                return _Resp(json.dumps(releases_payload).encode("utf-8"))
+            if "cudart-" in url:
+                return _Resp(cudart_tar)
+            return _Resp(llama_tar)
+
+    monkeypatch.setattr(sls, "_build_release_opener", lambda: _Opener())
+
+    bin_dir = tmp_path / "bin"
+    bin_path = sls.provision_llama_server_binary(install_dir=bin_dir)
+    assert bin_path == str(bin_dir / "llama-server")
+    assert downloaded_urls == [
+        sls.LLAMA_CPP_RELEASES_API,
+        "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        "https://github.com/ggml-org/llama.cpp/releases/download/b13171/cudart-llama-b13171-bin-ubuntu-cuda-12.8-x64.tar.gz",
+    ]
+    assert (bin_dir / "llama-server").is_file()
+    assert (bin_dir / "libggml-cuda.so").is_file()
+    assert (bin_dir / "libcudart.so.12.8.90").is_file()
+    assert (bin_dir / "libcudart.so.12").exists()
+
+    # Now test ensure_llama_server_binary repairing an existing bin_dir missing libcudart.so*
+    repair_dir = tmp_path / "repair_bin"
+    repair_dir.mkdir()
+    repair_exe = repair_dir / "llama-server"
+    repair_exe.write_bytes(b"#!/bin/sh\necho ok\n")
+    repair_exe.chmod(0o755)
+    (repair_dir / "libggml-cuda.so").write_bytes(b"\x7fELF")
+
+    monkeypatch.setattr(sls, "find_llama_server_binary", lambda explicit=None: str(repair_exe))
+
+    def fake_run_ldd_and_smi(cmd, **_kwargs):  # type: ignore[no-untyped-def]
+        class Proc:
+            returncode = 0
+            stderr = ""
+            stdout = (
+                "NVIDIA-SMI 560.35.03  CUDA Version: 12.6\n"
+                if cmd == ["nvidia-smi"]
+                else "\tlibcudart.so.12 => not found\n"
+            )
+
+        return Proc()
+
+    monkeypatch.setattr(sls.subprocess, "run", fake_run_ldd_and_smi)
+    downloaded_urls.clear()
+
+    repaired_bin = sls.ensure_llama_server_binary()
+    assert repaired_bin == str(repair_exe)
+    assert (repair_dir / "libcudart.so.12").exists()
+    assert len(downloaded_urls) == 3
+
+
+def test_deploy_surfaces_start_json_error_with_log_tail_when_stderr_nonempty() -> None:
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        llama_server_base_url="http://127.0.0.1:8080",
+    )
+    store = SessionStore()
+    session = store.create_session(
+        user=UserProfile(id="u-err", email="err@example.com", name="Err User"),
+        access_token="ya29.err-token",
+    )
+    session.runtime_session_id = "colab-rt-err"
+    session.runtime_state = "running"
+    session.gpu = parse_nvidia_smi_output("Tesla T4, 15360, 14900")
+
+    detailed_error = (
+        "llama-server exited prematurely with code 127 before becoming healthy.\n"
+        "--- /tmp/llama_server.log (tail) ---\n"
+        "error while loading shared libraries: libcudart.so.12: cannot open shared object file"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://colaboratory.googleapis.com/mcp":
+            body = json.loads(request.content.decode("utf-8"))
+            code = body["params"]["arguments"].get("code", "")
+            if "start_llama_server.py" in code:
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "stdout": json.dumps({"ok": False, "error": detailed_error}, indent=2) + "\n",
+                            "stderr": "[start_llama_server] Launching isolated OS process...\n"
+                            "[start_llama_server] Health verification failed; cleaning up.\n",
+                            "exit_code": 1,
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": '{"ok": true}', "stderr": "", "exit_code": 0}},
+            )
+        return httpx.Response(404)
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    resp = client.post(
+        "/models/deploy",
+        json={"model_id": "deepseek-r1-distill-qwen-7b-q4_k_m", "context_length": 8192},
+    )
+    assert resp.status_code == 502
+    detail = resp.json()["detail"]
+    assert "libcudart.so.12" in detail
+    assert "/tmp/llama_server.log" in detail
+
+
+def test_deploy_surfaces_download_json_error_when_stderr_has_progress_logs() -> None:
+    for hf_token in ("", "hf_test_tok"):
+        settings = Settings(
+            frontend_origin="http://localhost:3000",
+            allowed_origins="http://localhost:3000",
+            llama_server_base_url="http://127.0.0.1:8080",
+            hf_token=hf_token,
+        )
+        store = SessionStore()
+        session = store.create_session(
+            user=UserProfile(id="u-dl-err", email="dlerr@example.com", name="DL Err"),
+            access_token="ya29.dl-err-token",
+        )
+        session.runtime_session_id = "colab-rt-dl-err"
+        session.runtime_state = "running"
+        session.gpu = parse_nvidia_smi_output("Tesla T4, 15360, 14900")
+
+        dl_error = "Insufficient free disk space on /content/models: need 5.20 GB, have 1.10 GB."
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) == "https://colaboratory.googleapis.com/mcp":
+                body = json.loads(request.content.decode("utf-8"))
+                code = body["params"]["arguments"].get("code", "")
+                if "download_model.py" in code:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": {
+                                "stdout": json.dumps({"ok": False, "error": dl_error}, indent=2) + "\n",
+                                "stderr": "[download_model] Resolving repo metadata...\n"
+                                "[download_model] Downloading 4.68 GB...\n",
+                                "exit_code": 1,
+                            },
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": '{"ok": true}', "stderr": "", "exit_code": 0}},
+                )
+            return httpx.Response(404)
+
+        bridge = ColabBridge(
+            settings=settings,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        app = create_app(settings=settings)
+        app.dependency_overrides[get_settings] = lambda: settings
+        app.dependency_overrides[get_session_store] = lambda: store
+        app.dependency_overrides[get_colab_bridge] = lambda: bridge
+        client = TestClient(app)
+        client.cookies.set("colab_agent_sid", session.session_id)
+
+        resp = client.post(
+            "/models/deploy",
+            json={"model_id": "deepseek-r1-distill-qwen-7b-q4_k_m", "context_length": 8192},
+        )
+        assert resp.status_code == 502
+        detail = resp.json()["detail"]
+        assert dl_error in detail
+        assert "Resolving repo metadata" not in detail

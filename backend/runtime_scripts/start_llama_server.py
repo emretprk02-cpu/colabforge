@@ -38,8 +38,21 @@ DEFAULT_PORT = 8080
 DEFAULT_NGL = 99
 DEFAULT_CUDA_OVERHEAD_GB = 1.5
 MIN_CTX = 2048
+MIN_CONTEXT_LENGTH = 4096
 MAX_CTX = 32768
 CTX_STEP = 1024
+
+_OOM_ERROR_RE = re.compile(
+    r"out of memory|cudamalloc|failed to allocate|ggml_assert.*alloc|insufficient memory",
+    re.IGNORECASE,
+)
+_FLASH_ATTN_ERROR_RE = re.compile(
+    r"(?:error|invalid|unknown|unrecognized|unsupported|not\s+supported|not\s+available|unavailable|failed|abort|assert|cannot|unable)"
+    r"[^\n]*(?:--flash[-_]attn|flash[-_ ]attn(?:ention)?)"
+    r"|(?:--flash[-_]attn|flash[-_ ]attn(?:ention)?)"
+    r"[^\n]*(?:error|invalid|unknown|unrecognized|unsupported|not\s+supported|not\s+available|unavailable|failed|abort|assert|cannot|unable|requires)",
+    re.IGNORECASE,
+)
 
 DEFAULT_PID_FILE = "/tmp/llama_server.pid"
 DEFAULT_LOG_FILE = "/tmp/llama_server.log"
@@ -436,6 +449,105 @@ def _extract_release_archive(archive_path: Path, bin_dir: Path) -> None:
             link_path.unlink(missing_ok=True)
 
 
+def _detect_driver_cuda_version() -> tuple[int, int] | None:
+    """Query ``nvidia-smi`` (short timeout) and parse ``CUDA Version: <major>.<minor>``."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    output = f"{proc.stdout}\n{proc.stderr}"
+    match = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", output, re.IGNORECASE)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def _parse_asset_cuda_version(name: str) -> tuple[int, int] | None:
+    """Extract ``(major, minor)`` CUDA toolkit version from a release asset filename."""
+    match = re.search(r"cuda-(?P<maj>\d+)\.(?P<min>\d+)", name)
+    if match:
+        return (int(match.group("maj")), int(match.group("min")))
+    match = re.search(r"(?:^|[-_])cu(?P<maj>\d+)\.(?P<min>\d+)(?:[-_.]|$)", name)
+    if match:
+        return (int(match.group("maj")), int(match.group("min")))
+    match = re.search(r"(?:^|[-_])cu(?P<maj>1\d)(?P<min>\d)(?:[-_.]|$)", name)
+    if match:
+        return (int(match.group("maj")), int(match.group("min")))
+    match = re.search(r"(?:^|[-_])cu(?P<maj>\d{2})(?:[-_.]|$)", name)
+    if match:
+        return (int(match.group("maj")), 0)
+    return None
+
+
+def _find_companion_cudart_url(
+    release: dict[str, object],
+    cuda_ver: tuple[int, int] | None,
+    arch_token: str,
+) -> str | None:
+    """Find matching companion ``cudart-llama-*`` or ``cudart-*`` archive in the same release."""
+    assets = release.get("assets") or []
+    cudart_llama_url: str | None = None
+    cudart_generic_url: str | None = None
+    ver_token = f"cuda-{cuda_ver[0]}.{cuda_ver[1]}" if cuda_ver is not None else None
+
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name", "")).lower()
+        dl_url = str(asset.get("browser_download_url", ""))
+        if not dl_url or not _is_trusted_release_url(dl_url):
+            continue
+        if not (name.endswith(".tar.gz") or name.endswith(".tgz")):
+            continue
+        if not (name.startswith("cudart-llama-") or name.startswith("cudart-")):
+            continue
+        if "ubuntu" not in name or arch_token not in name:
+            continue
+        if cuda_ver is not None:
+            asset_ver = _parse_asset_cuda_version(name)
+            if (ver_token not in name) and (asset_ver != cuda_ver):
+                continue
+        elif "cuda" not in name:
+            continue
+        if name.startswith("cudart-llama-"):
+            cudart_llama_url = dl_url
+            break
+        if cudart_generic_url is None:
+            cudart_generic_url = dl_url
+
+    return cudart_llama_url or cudart_generic_url
+
+
+def _has_missing_shared_libs(targets: list[Path], env: dict[str, str]) -> bool:
+    """Return True if ``ldd`` reports ``not found`` for any target binary/shared library."""
+    for target in targets:
+        if not target.exists():
+            continue
+        try:
+            proc = subprocess.run(
+                ["ldd", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        output = f"{proc.stdout}\n{proc.stderr}"
+        if "not found" in output.lower():
+            return True
+    return False
+
+
 def provision_llama_server_binary(install_dir: str | Path = DEFAULT_LLAMA_BIN_DIR) -> str:
     """
     Download and install prebuilt Linux ``llama-server`` binary into ``/content/bin/llama-server``
@@ -470,10 +582,12 @@ def provision_llama_server_binary(install_dir: str | Path = DEFAULT_LLAMA_BIN_DI
     releases = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
     arch = platform.machine().lower()
     arch_token = "arm64" if "aarch64" in arch or "arm64" in arch else "x64"
-    preferred_url: str | None = None
-    fallback_url: str | None = None
+    driver_cuda = _detect_driver_cuda_version()
 
-    for release in releases:
+    cuda_candidates: list[tuple[int, dict[str, object], tuple[int, int] | None, str, str]] = []
+    cpu_candidates: list[tuple[int, dict[str, object], str, str]] = []
+
+    for rel_idx, release in enumerate(releases):
         if not isinstance(release, dict):
             continue
         assets = release.get("assets") or []
@@ -488,24 +602,56 @@ def provision_llama_server_binary(install_dir: str | Path = DEFAULT_LLAMA_BIN_DI
                 continue
             if not (name.endswith(".tar.gz") or name.endswith(".tgz")):
                 continue
-            if "ubuntu" in name and arch_token in name:
-                if "cuda" in name or "cu12" in name:
-                    preferred_url = dl_url
-                    break
-                if fallback_url is None:
-                    fallback_url = dl_url
-        if preferred_url:
-            break
+            if "ubuntu" not in name or arch_token not in name:
+                continue
+            cuda_ver = _parse_asset_cuda_version(name)
+            if cuda_ver is not None or "cuda" in name or "cu12" in name or "cu13" in name:
+                cuda_candidates.append((rel_idx, release, cuda_ver, name, dl_url))
+            else:
+                cpu_candidates.append((rel_idx, release, name, dl_url))
 
-    chosen_url = preferred_url or fallback_url
+    chosen_url: str | None = None
+    cudart_url: str | None = None
+
+    if cuda_candidates:
+        if driver_cuda is not None:
+            compatible = [
+                cand for cand in cuda_candidates if cand[2] is not None and cand[2] <= driver_cuda
+            ]
+            if compatible:
+                chosen = min(compatible, key=lambda c: (c[0], -c[2][0], -c[2][1]))  # type: ignore[index]
+            else:
+                chosen = min(
+                    cuda_candidates,
+                    key=lambda c: (c[2] if c[2] is not None else (999, 999), c[0]),
+                )
+        else:
+            chosen = min(
+                cuda_candidates,
+                key=lambda c: (
+                    c[0],
+                    -(c[2][0]) if c[2] is not None else 1,
+                    -(c[2][1]) if c[2] is not None else 1,
+                ),
+            )
+        _, chosen_release, chosen_cuda_ver, _, chosen_url = chosen
+        cudart_url = _find_companion_cudart_url(chosen_release, chosen_cuda_ver, arch_token)
+    elif cpu_candidates:
+        _, _, _, chosen_url = cpu_candidates[0]
+
     if not chosen_url:
         raise FileNotFoundError(
             "No compatible prebuilt Linux llama-server release archive found on GitHub."
         )
     if not _is_trusted_release_url(chosen_url):
         raise urllib.error.URLError(f"Untrusted llama-server release archive URL: {chosen_url}")
+    if cudart_url and not _is_trusted_release_url(cudart_url):
+        raise urllib.error.URLError(f"Untrusted cudart release archive URL: {cudart_url}")
 
-    _log(f"Provisioning llama-server binary from {chosen_url} into {bin_dir}...")
+    _log(
+        f"Provisioning llama-server binary from {chosen_url} into {bin_dir}"
+        + (f" (driver CUDA={driver_cuda[0]}.{driver_cuda[1]})..." if driver_cuda else "...")
+    )
     with tempfile.TemporaryDirectory(prefix="llama_prov_") as tmpdir:
         archive_path = Path(tmpdir) / "llama.tar.gz"
         dl_req = urllib.request.Request(
@@ -515,8 +661,19 @@ def provision_llama_server_binary(install_dir: str | Path = DEFAULT_LLAMA_BIN_DI
         )
         with opener.open(dl_req, timeout=180.0) as resp, archive_path.open("wb") as out_f:
             shutil.copyfileobj(resp, out_f)
-
         _extract_release_archive(archive_path, bin_dir)
+
+        if cudart_url:
+            _log(f"Provisioning companion CUDA runtime libraries from {cudart_url} into {bin_dir}...")
+            cudart_archive_path = Path(tmpdir) / "cudart.tar.gz"
+            cudart_req = urllib.request.Request(
+                cudart_url,
+                headers={"User-Agent": "colab-agent-ide/2.0"},
+                method="GET",
+            )
+            with opener.open(cudart_req, timeout=180.0) as resp, cudart_archive_path.open("wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
+            _extract_release_archive(cudart_archive_path, bin_dir)
 
     if not target_bin.is_file() or not os.access(target_bin, os.X_OK):
         raise FileNotFoundError(
@@ -531,22 +688,57 @@ def ensure_llama_server_binary(
 ) -> str:
     """Find ``llama-server`` or provision it into ``/content/bin/llama-server`` if absent."""
     try:
-        return find_llama_server_binary(explicit_bin)
+        found_bin = find_llama_server_binary(explicit_bin)
     except FileNotFoundError:
         if explicit_bin is not None:
             raise
         return provision_llama_server_binary(install_dir=install_dir)
 
+    if explicit_bin is None and platform.system() == "Linux":
+        bin_dir = Path(found_bin).parent
+        ggml_cuda_files = sorted(bin_dir.glob("libggml-cuda.so*"))
+        has_cudart = any(bin_dir.glob("libcudart.so*"))
+        if ggml_cuda_files and not has_cudart:
+            ggml_target = bin_dir / "libggml-cuda.so"
+            if not ggml_target.exists():
+                ggml_target = ggml_cuda_files[0]
+            if _has_missing_shared_libs(
+                [ggml_target, Path(found_bin)],
+                env=_build_llama_subprocess_env(found_bin),
+            ):
+                _log(
+                    f"Companion CUDA runtime libs (libcudart.so*) are missing in {bin_dir}; "
+                    "re-provisioning llama-server and companion CUDA libraries..."
+                )
+                return provision_llama_server_binary(install_dir=bin_dir)
+
+    return found_bin
+
 
 def _build_llama_subprocess_env(resolved_bin: str) -> dict[str, str]:
-    """Prepend `Path(resolved_bin).parent` to LD_LIBRARY_PATH for bundled .so dependencies."""
+    """Prepend ``Path(resolved_bin).parent`` and existing CUDA dirs to ``LD_LIBRARY_PATH``."""
     env = dict(os.environ)
     bin_dir = str(Path(resolved_bin).parent)
     existing = env.get("LD_LIBRARY_PATH", "")
-    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
-    if bin_dir and (not parts or parts[0] != bin_dir):
-        parts = [bin_dir] + [p for p in parts if p != bin_dir]
-        env["LD_LIBRARY_PATH"] = os.pathsep.join(parts)
+    existing_parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(entry: str) -> None:
+        if entry and entry not in seen:
+            seen.add(entry)
+            ordered.append(entry)
+
+    _add(bin_dir)
+    for part in existing_parts:
+        _add(part)
+    for cuda_dir in ("/usr/local/cuda/compat", "/usr/local/cuda/lib64"):
+        if os.path.isdir(cuda_dir):
+            _add(cuda_dir)
+
+    if ordered:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(ordered)
     return env
 
 
@@ -758,14 +950,27 @@ def check_health_once(health_url: str, timeout: float = 3.0) -> tuple[bool, int,
         return False, 0, str(exc)
 
 
-def _read_log_tail(log_file: Path, max_lines: int = 30) -> str:
+def _read_log_tail(log_file: Path, max_lines: int = 30, start_offset: int = 0) -> str:
     if not log_file.exists():
         return ""
     try:
-        lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        with log_file.open("rb") as fh:
+            if start_offset > 0:
+                fh.seek(start_offset)
+            raw = fh.read()
+        lines = raw.decode("utf-8", errors="replace").splitlines()
         return "\n".join(lines[-max_lines:])
     except OSError:
         return ""
+
+
+def _strip_launcher_header_lines(text: str) -> str:
+    """Exclude launcher-written header lines so CMD flags never trigger child error heuristics."""
+    return "\n".join(
+        line
+        for line in text.splitlines()
+        if not (line.startswith("CMD: ") or line.startswith("=== llama-server launch @ "))
+    )
 
 
 def wait_for_health(
@@ -774,6 +979,7 @@ def wait_for_health(
     log_file: Path,
     timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
     poll_interval_seconds: float = DEFAULT_HEALTH_POLL_INTERVAL_SECONDS,
+    log_start_offset: int = 0,
 ) -> float:
     """Wait until ``GET /health`` reports healthy, failing fast if process crashes."""
     start_time = time.monotonic()
@@ -783,7 +989,7 @@ def wait_for_health(
     while time.monotonic() < deadline:
         exit_code = proc.poll()
         if exit_code is not None:
-            tail = _read_log_tail(log_file)
+            tail = _read_log_tail(log_file, start_offset=log_start_offset)
             raise RuntimeError(
                 f"llama-server exited prematurely with code {exit_code} before becoming healthy.\n"
                 f"--- {log_file} (tail) ---\n{tail}"
@@ -796,7 +1002,7 @@ def wait_for_health(
         last_detail = f"HTTP {status_code}: {detail}" if status_code else detail
         time.sleep(poll_interval_seconds)
 
-    tail = _read_log_tail(log_file)
+    tail = _read_log_tail(log_file, start_offset=log_start_offset)
     raise TimeoutError(
         f"llama-server failed to pass health check at '{health_url}' within {timeout_seconds:.0f}s "
         f"(last status: {last_detail}).\n--- {log_file} (tail) ---\n{tail}"
@@ -844,24 +1050,10 @@ def start_llama_server(
     )
 
     resolved_bin = ensure_llama_server_binary(llama_bin)
-    cmd = build_llama_server_command(
-        llama_bin=resolved_bin,
-        model_path=resolved_model,
-        dynamic_ctx=ctx_plan.dynamic_ctx,
-        host=host,
-        port=port,
-        ngl=ngl,
-        flash_attn_args=detect_flash_attn_args(resolved_bin),
-        use_jinja=True,
-    )
-
+    fa_args = detect_flash_attn_args(resolved_bin)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    _log(
-        f"GPU={gpu_info.name} (free={gpu_info.vram_free_gb:.2f} GB / total={gpu_info.vram_total_gb:.2f} GB) | "
-        f"model={model_weight_gb:.2f} GB | dynamic_ctx={ctx_plan.dynamic_ctx} "
-        f"(est. q8_0 KV={ctx_plan.estimated_kv_cache_gb:.2f} GB)"
-    )
-    _log(f"Launching isolated OS process: {' '.join(cmd)}")
+    base_url = f"http://{host}:{port}"
+    health_url = f"{base_url}/health"
 
     popen_kwargs: dict[str, object] = {
         "stdin": subprocess.DEVNULL,
@@ -873,33 +1065,87 @@ def start_llama_server(
     else:
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
-    with log_path.open("ab") as log_fh:
-        header = (
-            f"\n=== llama-server launch @ {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} ===\n"
-            f"CMD: {' '.join(cmd)}\n"
-        ).encode()
-        log_fh.write(header)
-        log_fh.flush()
-
-        proc = subprocess.Popen(
-            cmd,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            **popen_kwargs,
-        )
-
-    _write_text_atomic(pid_path, f"{proc.pid}\n")
-
-    base_url = f"http://{host}:{port}"
-    health_url = f"{base_url}/health"
+    oom_retried = False
+    fa_retried = False
 
     try:
-        startup_seconds = wait_for_health(
-            proc=proc,
-            health_url=health_url,
-            log_file=log_path,
-            timeout_seconds=health_timeout_seconds,
-        )
+        while True:
+            cmd = build_llama_server_command(
+                llama_bin=resolved_bin,
+                model_path=resolved_model,
+                dynamic_ctx=ctx_plan.dynamic_ctx,
+                host=host,
+                port=port,
+                ngl=ngl,
+                flash_attn_args=fa_args,
+                use_jinja=True,
+            )
+
+            _log(
+                f"GPU={gpu_info.name} (free={gpu_info.vram_free_gb:.2f} GB / total={gpu_info.vram_total_gb:.2f} GB) | "
+                f"model={model_weight_gb:.2f} GB | dynamic_ctx={ctx_plan.dynamic_ctx} "
+                f"(est. q8_0 KV={ctx_plan.estimated_kv_cache_gb:.2f} GB)"
+            )
+            _log(f"Launching isolated OS process: {' '.join(cmd)}")
+
+            with log_path.open("ab") as log_fh:
+                header = (
+                    f"\n=== llama-server launch @ {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} ===\n"
+                    f"CMD: {' '.join(cmd)}\n"
+                ).encode()
+                log_fh.write(header)
+                log_fh.flush()
+                launch_output_offset = log_fh.tell()
+
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    **popen_kwargs,
+                )
+
+            _write_text_atomic(pid_path, f"{proc.pid}\n")
+
+            try:
+                startup_seconds = wait_for_health(
+                    proc=proc,
+                    health_url=health_url,
+                    log_file=log_path,
+                    timeout_seconds=health_timeout_seconds,
+                    log_start_offset=launch_output_offset,
+                )
+                break
+            except (RuntimeError, TimeoutError) as exc:
+                child_tail = _read_log_tail(log_path, start_offset=launch_output_offset)
+                err_text = _strip_launcher_header_lines(f"{exc}\n{child_tail}")
+                if (
+                    not oom_retried
+                    and _OOM_ERROR_RE.search(err_text)
+                    and ctx_plan.dynamic_ctx > MIN_CONTEXT_LENGTH
+                ):
+                    oom_retried = True
+                    stop_llama_server(pid_path, grace_seconds=5.0)
+                    prev_ctx = ctx_plan.dynamic_ctx
+                    retry_ctx = max(MIN_CONTEXT_LENGTH, prev_ctx // 2)
+                    ctx_plan = calculate_dynamic_ctx(
+                        free_vram_gb=gpu_info.vram_free_gb,
+                        model_weight_gb=model_weight_gb,
+                        cuda_overhead_gb=cuda_overhead_gb,
+                        requested_ctx=retry_ctx,
+                    )
+                    _log(
+                        f"OOM / VRAM allocation failure detected at ctx={prev_ctx}; "
+                        f"retrying llama-server once with halved ctx={ctx_plan.dynamic_ctx} "
+                        f"(est. q8_0 KV={ctx_plan.estimated_kv_cache_gb:.2f} GB)."
+                    )
+                    continue
+                if not fa_retried and fa_args and _FLASH_ATTN_ERROR_RE.search(err_text):
+                    fa_retried = True
+                    stop_llama_server(pid_path, grace_seconds=5.0)
+                    fa_args = []
+                    _log("Flash-attention flag error detected; retrying llama-server once without --flash-attn.")
+                    continue
+                raise
     except Exception:
         _log("Health verification failed; cleaning up llama-server OS process.")
         stop_llama_server(pid_path, grace_seconds=5.0)
@@ -1052,10 +1298,9 @@ def main(argv: list[str] | None = None) -> int:
         urllib.error.URLError,
         subprocess.SubprocessError,
     ) as exc:
+        _log(f"ERROR: {exc}")
         if args.json_output:
             sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, indent=2) + "\n")
-        else:
-            _log(f"ERROR: {exc}")
         return 1
 
     if args.json_output:

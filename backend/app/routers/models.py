@@ -117,6 +117,28 @@ def _parse_last_json_object(stdout_text: str) -> dict[str, Any]:
     return last_obj
 
 
+def _extract_script_error_detail(
+    res: Any,
+    *,
+    json_keys: tuple[str, ...] = ("error", "message"),
+) -> str:
+    """Extract the most informative error detail from a failed runtime script result."""
+    err_json = _parse_last_json_object(getattr(res, "stdout", "") or "")
+    for key in json_keys:
+        val = str(err_json.get(key) or "").strip()
+        if val:
+            return val
+    stderr_text = str(getattr(res, "stderr", "") or "").strip()
+    if stderr_text:
+        return stderr_text
+    stdout_text = str(getattr(res, "stdout", "") or "").strip()
+    if stdout_text:
+        return stdout_text
+    if getattr(res, "timed_out", False):
+        return "execution timed out"
+    return f"exit code {getattr(res, 'exit_code', 'unknown')}"
+
+
 @router.get("/compatible", response_model=CompatibleModelsResponse)
 async def list_compatible_models(
     vram_gb: Optional[float] = Query(default=None, ge=0.0, le=1024.0),
@@ -352,9 +374,10 @@ async def deploy_model(
                     _require_active_deploy_runtime(session, target_runtime_sid)
                     await _refresh_activity(allow_remote_touch=True)
                     if dl_res.exit_code != 0 or dl_res.timed_out:
+                        err_detail = _extract_script_error_detail(dl_res)
                         raise HTTPException(
                             status_code=status.HTTP_502_BAD_GATEWAY,
-                            detail=f"Model download failed on Colab NVMe: {dl_res.stderr or dl_res.stdout}",
+                            detail=f"Model download failed on Colab NVMe: {err_detail}",
                         )
 
                     if payload.storage_target == "nvme_and_gdrive":
@@ -390,12 +413,9 @@ async def deploy_model(
                             raw_fid = store_json.get("file_id")
                             drive_file_id = str(raw_fid) if raw_fid else None
                         else:
-                            err_json = _parse_last_json_object(store_res.stdout)
-                            detail_msg = (
-                                str(err_json.get("message") or "").strip()
-                                or store_res.stderr.strip()
-                                or store_res.stdout.strip()
-                                or f"exit code {store_res.exit_code}"
+                            detail_msg = _extract_script_error_detail(
+                                store_res,
+                                json_keys=("message", "error"),
                             )
                             drive_warning = (
                                 f"Uyarı: Model Google Drive önbelleğine kaydedilemedi ({detail_msg}), "
@@ -418,9 +438,10 @@ async def deploy_model(
                 _require_active_deploy_runtime(session, target_runtime_sid)
                 await _refresh_activity(allow_remote_touch=True)
                 if start_res.exit_code != 0 or start_res.timed_out:
+                    err_detail = _extract_script_error_detail(start_res)
                     raise HTTPException(
                         status_code=status.HTTP_502_BAD_GATEWAY,
-                        detail=f"Failed to start isolated llama-server: {start_res.stderr or start_res.stdout}",
+                        detail=f"Failed to start isolated llama-server: {err_detail}",
                     )
                 start_json = _parse_last_json_object(start_res.stdout)
                 raw_ctx = start_json.get("dynamic_ctx")

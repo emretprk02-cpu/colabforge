@@ -581,3 +581,193 @@ def test_download_model_fails_closed_on_gaierror_port_non_global_and_initial_url
             hf_token=None,
             force=False,
         )
+
+
+def test_start_llama_server_oom_and_flash_attn_retry_env_and_json_error_logging(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import os
+    from runtime_scripts import start_llama_server
+
+    model_file = tmp_path / "model.gguf"
+    model_file.write_bytes(b"GGUF" + b"\x00" * 4096)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    llama_bin = bin_dir / "llama-server"
+    llama_bin.write_bytes(b"#!/bin/sh\necho ok\n")
+
+    # 1) _build_llama_subprocess_env prepends bin_dir, deduplicates, and only adds existing CUDA dirs
+    cuda_compat = tmp_path / "cuda_compat"
+    cuda_compat.mkdir()
+    monkeypatch.setenv("LD_LIBRARY_PATH", f"/existing/lib{os.pathsep}{bin_dir}{os.pathsep}/existing/lib")
+    orig_isdir = start_llama_server.os.path.isdir
+    monkeypatch.setattr(
+        start_llama_server.os.path,
+        "isdir",
+        lambda p: (p == "/usr/local/cuda/compat") or (False if p == "/usr/local/cuda/lib64" else orig_isdir(p)),
+    )
+    env = start_llama_server._build_llama_subprocess_env(str(llama_bin))
+    ld_parts = env["LD_LIBRARY_PATH"].split(os.pathsep)
+    assert ld_parts[0] == str(bin_dir)
+    assert "/usr/local/cuda/compat" in ld_parts
+    assert "/usr/local/cuda/lib64" not in ld_parts
+    assert len(ld_parts) == len(set(ld_parts))
+
+    # 2) OOM retry halves dynamic_ctx (16384 -> 8192) and succeeds on retry
+    gpu_info = start_llama_server.GpuMemoryInfo(
+        name="Tesla T4",
+        memory_total_mb=15360,
+        memory_free_mb=14900,
+        vram_total_gb=15.0,
+        vram_free_gb=14.551,
+        vram_used_gb=0.449,
+    )
+    monkeypatch.setattr(start_llama_server, "query_gpu_memory", lambda gpu_index=0: gpu_info)
+    monkeypatch.setattr(start_llama_server, "ensure_llama_server_binary", lambda explicit=None: str(llama_bin))
+    monkeypatch.setattr(start_llama_server, "detect_flash_attn_args", lambda _b: ["--flash-attn", "on"])
+    monkeypatch.setattr(start_llama_server, "stop_llama_server", lambda pid_file, grace_seconds=5.0: {"ok": True})
+
+    seen_cmds: list[list[str]] = []
+
+    class FakeProc:
+        def __init__(self, pid: int, exit_code: int | None) -> None:
+            self.pid = pid
+            self._exit_code = exit_code
+
+        def poll(self) -> int | None:
+            return self._exit_code
+
+    def fake_popen_oom(cmd, stdout=None, **_kwargs):  # type: ignore[no-untyped-def]
+        seen_cmds.append(list(cmd))
+        if len(seen_cmds) == 1:
+            stdout.write(b"ggml_cuda_init: CUDA error: out of memory\n")
+            stdout.flush()
+            return FakeProc(101, 1)
+        return FakeProc(102, None)
+
+    monkeypatch.setattr(start_llama_server.subprocess, "Popen", fake_popen_oom)
+    monkeypatch.setattr(start_llama_server, "check_health_once", lambda _url: (True, 200, '{"status":"ok"}'))
+
+    res = start_llama_server.start_llama_server(
+        model_path=model_file,
+        requested_ctx=16384,
+        pid_file=tmp_path / "llama.pid",
+        log_file=tmp_path / "llama.log",
+        health_timeout_seconds=10.0,
+    )
+    assert res.ok is True
+    assert res.dynamic_ctx == 8192
+    assert len(seen_cmds) == 2
+    assert seen_cmds[0][seen_cmds[0].index("-c") + 1] == "16384"
+    assert seen_cmds[1][seen_cmds[1].index("-c") + 1] == "8192"
+
+    # 3) Flash-attention flag error retries without --flash-attn and succeeds
+    seen_cmds.clear()
+
+    def fake_popen_fa(cmd, stdout=None, **_kwargs):  # type: ignore[no-untyped-def]
+        seen_cmds.append(list(cmd))
+        if len(seen_cmds) == 1:
+            stdout.write(b"error: invalid argument: --flash-attn\n")
+            stdout.flush()
+            return FakeProc(201, 1)
+        return FakeProc(202, None)
+
+    monkeypatch.setattr(start_llama_server.subprocess, "Popen", fake_popen_fa)
+    res_fa = start_llama_server.start_llama_server(
+        model_path=model_file,
+        requested_ctx=4096,
+        pid_file=tmp_path / "llama_fa.pid",
+        log_file=tmp_path / "llama_fa.log",
+        health_timeout_seconds=10.0,
+    )
+    assert res_fa.ok is True
+    assert len(seen_cmds) == 2
+    assert "--flash-attn" in seen_cmds[0]
+    assert "--flash-attn" not in seen_cmds[1]
+
+    # 4) main(--json) ALWAYS logs ERROR to stderr AND emits JSON error to stdout
+    capsys.readouterr()
+    monkeypatch.setattr(
+        start_llama_server,
+        "start_llama_server",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("fatal crash\n--- log tail ---\nlibcudart missing")),
+    )
+    rc = start_llama_server.main(["--model-path", str(model_file), "--json"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "ERROR: fatal crash" in captured.err
+    parsed_out = json.loads(captured.out)
+    assert parsed_out["ok"] is False
+    assert "libcudart missing" in parsed_out["error"]
+
+
+def test_start_llama_server_does_not_falsely_retry_flash_attn_on_early_non_fa_errors(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from runtime_scripts import start_llama_server
+
+    model_file = tmp_path / "error-named-model.gguf"
+    model_file.write_bytes(b"GGUF" + b"\x00" * 4096)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    llama_bin = bin_dir / "llama-server"
+    llama_bin.write_bytes(b"#!/bin/sh\necho ok\n")
+
+    gpu_info = start_llama_server.GpuMemoryInfo(
+        name="Tesla T4",
+        memory_total_mb=15360,
+        memory_free_mb=14900,
+        vram_total_gb=15.0,
+        vram_free_gb=14.551,
+        vram_used_gb=0.449,
+    )
+    monkeypatch.setattr(start_llama_server, "query_gpu_memory", lambda gpu_index=0: gpu_info)
+    monkeypatch.setattr(start_llama_server, "ensure_llama_server_binary", lambda explicit=None: str(llama_bin))
+    monkeypatch.setattr(start_llama_server, "detect_flash_attn_args", lambda _b: ["--flash-attn", "on"])
+    monkeypatch.setattr(start_llama_server, "stop_llama_server", lambda pid_file, grace_seconds=5.0: {"ok": True})
+
+    class FakeProc:
+        def __init__(self, pid: int, exit_code: int | None) -> None:
+            self.pid = pid
+            self._exit_code = exit_code
+
+        def poll(self) -> int | None:
+            return self._exit_code
+
+    early_errors = (
+        b"error while loading shared libraries: libcudart.so.12: cannot open shared object file\n",
+        b"llama_model_load: error loading model: invalid GGUF magic\n",
+        b"error: invalid argument: --jinja\n",
+        b"ggml_cuda_init: CUDA error: out of memory\n",
+        b"llama_context: flash_attn = 1\nerror: failed to initialize backend\n",
+    )
+
+    for idx, err_bytes in enumerate(early_errors):
+        seen_cmds: list[list[str]] = []
+        log_path = tmp_path / f"early_{idx}.log"
+        # Pre-seed log with an old flash-attn error from an earlier session to verify offset isolation
+        log_path.write_text("error: invalid argument: --flash-attn\n", encoding="utf-8")
+
+        def fake_popen(cmd, stdout=None, _err=err_bytes, _cmds=seen_cmds, **_kwargs):  # type: ignore[no-untyped-def]
+            _cmds.append(list(cmd))
+            stdout.write(_err)
+            stdout.flush()
+            return FakeProc(300 + len(_cmds), 1)
+
+        monkeypatch.setattr(start_llama_server.subprocess, "Popen", fake_popen)
+        with pytest.raises(RuntimeError) as exc_info:
+            start_llama_server.start_llama_server(
+                model_path=model_file,
+                requested_ctx=start_llama_server.MIN_CONTEXT_LENGTH,
+                pid_file=tmp_path / f"early_{idx}.pid",
+                log_file=log_path,
+                health_timeout_seconds=10.0,
+            )
+        assert len(seen_cmds) == 1
+        assert "--flash-attn" in seen_cmds[0]
+        assert "CMD:" not in str(exc_info.value)
+        assert _err_line(err_bytes) in str(exc_info.value)
+
+
+def _err_line(raw: bytes) -> str:
+    return raw.decode("utf-8").splitlines()[0]
