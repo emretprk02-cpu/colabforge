@@ -1747,9 +1747,17 @@ class ColabBridge:
             access_token=access_token,
             runtime_session_id=runtime_session_id,
             command=NVIDIA_SMI_QUERY_CMD,
-            timeout_seconds=30,
+            timeout_seconds=90,
             runtime_endpoint=runtime_endpoint,
         )
+        if result.timed_out:
+            result = await self.execute_shell(
+                access_token=access_token,
+                runtime_session_id=runtime_session_id,
+                command=NVIDIA_SMI_QUERY_CMD,
+                timeout_seconds=90,
+                runtime_endpoint=runtime_endpoint,
+            )
         if result.exit_code != 0 or result.timed_out:
             raise ColabBridgeError(
                 f"Failed to query GPU via nvidia-smi: {result.stderr or result.status}"
@@ -1776,7 +1784,7 @@ class ColabBridge:
                 access_token=access_token,
                 runtime_session_id=runtime_session_id,
                 code=code,
-                timeout_seconds=15,
+                timeout_seconds=45,
                 runtime_endpoint=runtime_endpoint,
             )
             if result.exit_code != 0 or result.timed_out:
