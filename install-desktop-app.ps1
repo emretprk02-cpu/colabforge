@@ -41,7 +41,7 @@ if (Test-Path -LiteralPath $BootstrapScript -PathType Leaf) {
 }
 
 if (-not $ShortcutsOnly) {
-    [void](Ensure-ProjectDependencies -RootDir $RootDir -VerboseProgress)
+    [void](Ensure-ProjectDependencies -RootDir $RootDir -VerboseProgress -BuildWeb)
 }
 
 $WshShell = New-Object -ComObject WScript.Shell

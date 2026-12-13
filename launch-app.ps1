@@ -296,10 +296,21 @@ try {
         }
         $FrontendHealthy = ($null -ne $WebPort)
 
-        # 2. Bootstrap Python/Node/.venv/node_modules automatically if either service needs launching
+        # 2. Fast-path when .venv, node_modules, and production .next/BUILD_ID already exist
+        $FastVenvPython = Join-Path $BackendDir ".venv\Scripts\python.exe"
+        $FastNextBin = Join-Path $WebDir "node_modules\.bin\next.cmd"
+        $BuildIdPath = Join-Path $WebDir ".next\BUILD_ID"
         $Deps = $null
         if (-not $BackendHealthy -or -not $FrontendHealthy) {
-            $Deps = Ensure-ProjectDependencies -RootDir $RootDir
+            if (
+                (Test-Path -LiteralPath $FastVenvPython -PathType Leaf) -and
+                (Test-Path -LiteralPath $FastNextBin -PathType Leaf) -and
+                (Test-Path -LiteralPath $BuildIdPath -PathType Leaf)
+            ) {
+                $Deps = @{ VenvPython = $FastVenvPython }
+            } else {
+                $Deps = Ensure-ProjectDependencies -RootDir $RootDir
+            }
         }
 
         # 3. Start backend silently if not already healthy
@@ -383,8 +394,9 @@ try {
             $env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:$BackendPort"
             $env:NEXT_PUBLIC_WS_URL = "ws://127.0.0.1:$BackendPort/ws/agent"
             $NextBin = Join-Path $WebDir "node_modules\.bin\next.cmd"
+            $NextSubcommand = if (Test-Path -LiteralPath $BuildIdPath -PathType Leaf) { "start" } else { "dev" }
             $StartedFrontendProc = Start-Process -FilePath $NextBin `
-                -ArgumentList @("dev", "--hostname", "127.0.0.1", "--port", "$WebPort") `
+                -ArgumentList @($NextSubcommand, "--hostname", "127.0.0.1", "--port", "$WebPort") `
                 -WorkingDirectory $WebDir `
                 -WindowStyle Hidden `
                 -RedirectStandardOutput (Join-Path $LogDir "frontend.log") `

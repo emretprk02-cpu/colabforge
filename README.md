@@ -5,6 +5,14 @@
     <strong>Local-first AI Coding IDE powered by user-owned Google Colab GPU runtimes, isolated <code>llama-server</code> inference, Google Drive notebooks, Monaco Diff review, and a Zero-Client-Secret PKCE Auth Proxy.</strong>
   </p>
   <p>
+    <a href="https://github.com/emretprk02-cpu/colabforge/releases/latest/download/ColabForge-Setup.exe">
+      <img src="https://img.shields.io/badge/Download-ColabForge--Setup.exe_(Windows)-2ea44f?style=for-the-badge&logo=windows&logoColor=white" alt="Download ColabForge-Setup.exe for Windows" />
+    </a>
+    <a href="https://github.com/emretprk02-cpu/colabforge/releases/latest">
+      <img src="https://img.shields.io/badge/GitHub-Latest_Release-1f6feb?style=for-the-badge&logo=github&logoColor=white" alt="Latest Release" />
+    </a>
+  </p>
+  <p>
     <a href="#english">English</a> &middot; <a href="#türkçe">Türkçe</a>
   </p>
 </div>
@@ -77,8 +85,11 @@ First launch automatically creates `backend/.env` configured for the default pub
 
 #### 3. Launch ColabForge
 
-* **Windows 11 Standalone Desktop App (x64 & ARM64 — Zero Manual Prerequisites):**
-  1. Double-click `Install-ColabForge.bat` once. It automatically installs **Python 3.12** and **Node.js 22** (matching x64 or ARM64) if missing (no admin rights required), sets up all dependencies, and creates the **ColabForge** Windows 11 Desktop & Start Menu shortcut.
+* **Windows 10/11 1-Click Setup (Recommended — Fast ~3–5s Startup):**
+  1. Download [**ColabForge-Setup.exe**](https://github.com/emretprk02-cpu/colabforge/releases/latest/download/ColabForge-Setup.exe) directly from GitHub Releases and run it (no admin rights required; installs cleanly to `%LOCALAPPDATA%\Programs\ColabForge`, prepares Python/Node + one-time optimized UI build, and creates Desktop & Start Menu shortcuts).
+  2. Double-click the **ColabForge** icon to open in ~3–5 seconds.
+* **Windows 11 From Source / ZIP (`Install-ColabForge.bat`):**
+  1. Double-click `Install-ColabForge.bat` once. It automatically installs **Python 3.12** and **Node.js 22** (matching x64 or ARM64) if missing (no admin rights required), sets up all dependencies + optimized UI build, and creates the **ColabForge** Desktop & Start Menu shortcut.
   2. Double-click the **ColabForge** icon to launch directly in its own standalone window without browser tabs or terminal windows.
 * **macOS / Linux Standalone App:** Run `./launch-app.sh` (or double-click `ColabForge.command` on macOS / `ColabForge.desktop` on Linux) to start in a standalone app window.
 * **Windows CLI:** `.\start.ps1` (use `.\start.ps1 -WebPort 3001` if port `3000` is busy)
@@ -136,8 +147,11 @@ ColabForge varsayılan olarak herkese açık canlı Auth Proxy (`https://auth-pr
 
 #### 3. Çalıştırma
 
-* **Windows 11 Masaüstü Uygulaması (x64 & ARM64 — Sıfır Ön Kurulum):**
-  1. Kök dizindeki `Install-ColabForge.bat` dosyasına bir kez çift tıklayın. Bilgisayarda eksikse **Python 3.12** ve **Node.js 22** (x64 veya ARM64 mimarisine uygun şekilde) yönetici izni gerekmeden otomatik indirilir, tüm bağımlılıklar hazırlanır ve Windows 11 Masaüstü & Başlat Menüsü üzerinde **ColabForge** kısayolu oluşturulur.
+* **Windows 10/11 Tek Tıkla Setup (Önerilen — Hızlı ~3–5 sn Açılış):**
+  1. [**ColabForge-Setup.exe**](https://github.com/emretprk02-cpu/colabforge/releases/latest/download/ColabForge-Setup.exe) dosyasını doğrudan indirip çalıştırın (yönetici izni gerekmez; OneDrive dışına `%LOCALAPPDATA%\Programs\ColabForge` içine kurulur, tek seferlik hızlı arayüz derlemesini hazırlar ve Masaüstü/Başlat Menüsü kısayollarını ekler).
+  2. Masaüstündeki **ColabForge** simgesine çift tıklayıp ~3–5 saniyede açın.
+* **Kaynak Kod / ZIP ile Kurulum (`Install-ColabForge.bat`):**
+  1. Kök dizindeki `Install-ColabForge.bat` dosyasına bir kez çift tıklayın. Bilgisayarda eksikse **Python 3.12** ve **Node.js 22** (x64 veya ARM64 mimarisine uygun şekilde) yönetici izni gerekmeden otomatik indirilir, tüm bağımlılıklar + hızlı arayüz derlemesi hazırlanır ve Masaüstü & Başlat Menüsü üzerinde **ColabForge** kısayolu oluşturulur.
   2. Oluşan **ColabForge** kısayoluna tıklayıp uygulamayı tarayıcı sekmesiz kendi penceresinde başlatın.
 * **macOS / Linux Masaüstü Uygulaması:** Tek pencereli bağımsız uygulama olarak başlatmak için `./launch-app.sh` çalıştırın (veya macOS'ta `ColabForge.command`, Linux'ta `ColabForge.desktop` dosyasına çift tıklayın).
 * **Windows Komut Satırı:** `.\start.ps1` (port `3000` doluysa `.\start.ps1 -WebPort 3001`)

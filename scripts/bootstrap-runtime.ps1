@@ -468,7 +468,7 @@ function Ensure-Node([switch]$VerboseProgress) {
     return $npmPath
 }
 
-function Ensure-ProjectDependencies([string]$RootDir, [switch]$VerboseProgress) {
+function Ensure-ProjectDependencies([string]$RootDir, [switch]$VerboseProgress, [switch]$BuildWeb) {
     Ensure-BackendEnv -RootDir $RootDir
     $PythonExe = Ensure-Python -RootDir $RootDir -VerboseProgress:$VerboseProgress
     $NpmCmd = Ensure-Node -VerboseProgress:$VerboseProgress
@@ -516,6 +516,26 @@ function Ensure-ProjectDependencies([string]$RootDir, [switch]$VerboseProgress) 
             $npmExit = Invoke-NativeLogged -ExePath $NpmCmd -ArgList @("install", "--no-audit", "--no-fund") -VerboseProgress:$VerboseProgress
             if ($npmExit -ne 0) {
                 throw "npm install failed in apps/web."
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    $BuildIdPath = Join-Path $WebDir ".next\BUILD_ID"
+    if ($BuildWeb -and -not (Test-Path -LiteralPath $BuildIdPath -PathType Leaf)) {
+        if ($VerboseProgress) {
+            Write-Host "[ColabForge] Building optimized UI bundle once for fast startup..." -ForegroundColor Cyan
+        }
+        Push-Location -LiteralPath $WebDir
+        try {
+            $env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:8000"
+            $env:NEXT_PUBLIC_WS_URL = "ws://127.0.0.1:8000/ws/agent"
+            $buildExit = Invoke-NativeLogged -ExePath $NpmCmd -ArgList @("run", "build") -VerboseProgress:$VerboseProgress
+            if ($buildExit -ne 0 -or -not (Test-Path -LiteralPath $BuildIdPath -PathType Leaf)) {
+                if ($VerboseProgress) {
+                    Write-Host "[ColabForge] WARNING: Production UI build skipped; falling back to dev mode." -ForegroundColor Yellow
+                }
             }
         } finally {
             Pop-Location
