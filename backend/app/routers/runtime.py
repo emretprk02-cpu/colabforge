@@ -461,10 +461,12 @@ async def start_runtime(
         )
         if not healthy and session.active_model_id and session.runtime_session_id:
             try:
+                llama_port = urlparse(session.llama_server_url or settings.llama_server_base_url).port or 8080
                 healthy = await bridge.check_remote_llama_health(
                     access_token=token,
                     runtime_session_id=session.runtime_session_id,
                     runtime_endpoint=session.runtime_endpoint,
+                    port=llama_port,
                 )
             except Exception as exc:
                 logger.debug("Remote llama-server health fallback failed in start_runtime: %s", exc)
@@ -561,10 +563,12 @@ async def runtime_status(
                     settings=settings,
                     store=store,
                 )
+                llama_port = urlparse(session.llama_server_url or settings.llama_server_base_url).port or 8080
                 healthy = await bridge.check_remote_llama_health(
                     access_token=token,
                     runtime_session_id=session.runtime_session_id,
                     runtime_endpoint=session.runtime_endpoint,
+                    port=llama_port,
                 )
             except Exception as exc:
                 logger.debug("Remote llama-server health fallback failed in runtime_status: %s", exc)

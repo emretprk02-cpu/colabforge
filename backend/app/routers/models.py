@@ -447,6 +447,9 @@ async def deploy_model(
                 raw_ctx = start_json.get("dynamic_ctx")
                 if not isinstance(raw_ctx, bool) and isinstance(raw_ctx, (int, float)) and raw_ctx > 0:
                     actual_context_length = int(raw_ctx)
+                raw_port = start_json.get("port")
+                if not isinstance(raw_port, bool) and isinstance(raw_port, int) and 1 <= raw_port <= 65535:
+                    llama_url = f"http://127.0.0.1:{raw_port}"
             except ColabBridgeError as exc:
                 _require_active_deploy_runtime(session, target_runtime_sid)
                 raise HTTPException(
@@ -454,6 +457,9 @@ async def deploy_model(
                     detail=str(exc),
                 ) from exc
 
+            from urllib.parse import urlparse as _urlparse
+
+            llama_port = _urlparse(llama_url).port or 8080
             healthy = await bridge.check_llama_server_health(llama_url)
             _require_active_deploy_runtime(session, target_runtime_sid)
             if not healthy:
@@ -462,6 +468,7 @@ async def deploy_model(
                     access_token=colab_token,
                     runtime_session_id=runtime_sid,
                     runtime_endpoint=target_runtime_endpoint,
+                    port=llama_port,
                 )
                 _require_active_deploy_runtime(session, target_runtime_sid)
             if not healthy:
@@ -485,6 +492,7 @@ async def deploy_model(
             async with lifecycle_lock:
                 _require_active_deploy_runtime(session, target_runtime_sid)
                 session.active_model_id = spec.id
+                session.llama_server_url = llama_url
                 session.llama_server_healthy = True
                 session.last_activity_ts = time.time()
                 session.warning_active = False

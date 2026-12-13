@@ -1009,6 +1009,40 @@ def wait_for_health(
     )
 
 
+def _is_port_available(host: str, port: int) -> bool:
+    import socket
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _select_available_port(host: str, preferred_port: int) -> int:
+    if _is_port_available(host, preferred_port):
+        return preferred_port
+    for candidate in range(18080, 18121):
+        if candidate == preferred_port:
+            continue
+        if _is_port_available(host, candidate):
+            _log(f"Port {preferred_port} is already in use; switching to free port {candidate}.")
+            return candidate
+    import socket
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((host, 0))
+        chosen = int(s.getsockname()[1])
+    finally:
+        s.close()
+    _log(f"Port {preferred_port} is already in use; switching to ephemeral free port {chosen}.")
+    return chosen
+
+
 def start_llama_server(
     model_path: str | Path,
     host: str = DEFAULT_HOST,
@@ -1040,6 +1074,8 @@ def start_llama_server(
         _log(f"Stopping previous llama-server (PID {existing_pid}) to reclaim GPU VRAM...")
         stop_llama_server(pid_path)
         time.sleep(1.0)
+
+    port = _select_available_port(host, port)
 
     gpu_info = query_gpu_memory(gpu_index=gpu_index)
     ctx_plan = calculate_dynamic_ctx(

@@ -700,11 +700,15 @@ class AgentEngine:
             if not session.runtime_session_id:
                 raise
             token = await self._get_valid_access_token(session)
+            from urllib.parse import urlparse as _urlparse
+
+            llama_port = _urlparse(llama_server_url).port or 8080
             completion = await self._colab_bridge.relay_remote_llama_chat_completion(
                 access_token=token,
                 runtime_session_id=session.runtime_session_id,
                 payload=payload,
                 runtime_endpoint=session.runtime_endpoint,
+                port=llama_port,
                 timeout_seconds=self._settings.llama_server_timeout_seconds,
             )
             choices = completion.get("choices") or []
