@@ -296,18 +296,22 @@ try {
         }
         $FrontendHealthy = ($null -ne $WebPort)
 
-        # 2. Fast-path when .venv, node_modules, and production .next/BUILD_ID already exist
+        # 2. Fast-path when .venv, node_modules, production .next/BUILD_ID, and Node.js are ready
         $FastVenvPython = Join-Path $BackendDir ".venv\Scripts\python.exe"
         $FastNextBin = Join-Path $WebDir "node_modules\.bin\next.cmd"
         $BuildIdPath = Join-Path $WebDir ".next\BUILD_ID"
         $Deps = $null
         if (-not $BackendHealthy -or -not $FrontendHealthy) {
+            $FastNpmCmd = $null
             if (
                 (Test-Path -LiteralPath $FastVenvPython -PathType Leaf) -and
                 (Test-Path -LiteralPath $FastNextBin -PathType Leaf) -and
                 (Test-Path -LiteralPath $BuildIdPath -PathType Leaf)
             ) {
-                $Deps = @{ VenvPython = $FastVenvPython }
+                $FastNpmCmd = Find-RealNode
+            }
+            if ($FastNpmCmd) {
+                $Deps = @{ VenvPython = $FastVenvPython; NpmCmd = $FastNpmCmd }
             } else {
                 $Deps = Ensure-ProjectDependencies -RootDir $RootDir
             }
