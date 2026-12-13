@@ -44,6 +44,36 @@ logger = logging.getLogger(__name__)
 OPEN_THINK_TAG = "<think>"
 CLOSE_THINK_TAG = "</think>"
 
+MAX_CHAT_HISTORY_MESSAGES = 20
+MAX_CHAT_HISTORY_CHARS = 24_000
+MAX_STORED_HISTORY_MESSAGES = 40
+
+
+def _build_trimmed_history(raw_history: list[dict[str, str]]) -> list[dict[str, str]]:
+    """
+    Build a chronological slice of recent chat history bounded by both
+    MAX_CHAT_HISTORY_MESSAGES and MAX_CHAT_HISTORY_CHARS.
+    """
+    selected: list[dict[str, str]] = []
+    total_chars = 0
+    for item in reversed(raw_history):
+        if len(selected) >= MAX_CHAT_HISTORY_MESSAGES:
+            break
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant"):
+            continue
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if total_chars + len(content) > MAX_CHAT_HISTORY_CHARS:
+            break
+        selected.append({"role": role, "content": content})
+        total_chars += len(content)
+    selected.reverse()
+    return selected
+
 EventEmitter = Callable[[BaseModel], Awaitable[None]]
 ApprovalRequester = Callable[[ToolApprovalRequestEvent], Awaitable[ToolApprovalResponseEvent]]
 
@@ -330,8 +360,10 @@ class AgentEngine:
         timeout_seconds = self._settings.cell_execution_timeout_seconds
 
         system_prompt = self._build_system_prompt(prompt_event)
+        history_msgs = _build_trimmed_history(session.chat_history)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
+            *history_msgs,
             {"role": "user", "content": prompt_event.prompt},
         ]
 
@@ -391,6 +423,15 @@ class AgentEngine:
                 last_full_text = stream_result.full_text
 
                 if not stream_result.tool_calls:
+                    if last_full_text.strip():
+                        session.chat_history.append(
+                            {"role": "user", "content": prompt_event.prompt}
+                        )
+                        session.chat_history.append(
+                            {"role": "assistant", "content": last_full_text}
+                        )
+                        if len(session.chat_history) > MAX_STORED_HISTORY_MESSAGES:
+                            del session.chat_history[:-MAX_STORED_HISTORY_MESSAGES]
                     await emit(
                         AssistantMessageEvent(
                             turn_id=turn_id,
@@ -437,6 +478,15 @@ class AgentEngine:
                     )
 
                 if turn_count == max_turns:
+                    if last_full_text.strip():
+                        session.chat_history.append(
+                            {"role": "user", "content": prompt_event.prompt}
+                        )
+                        session.chat_history.append(
+                            {"role": "assistant", "content": last_full_text}
+                        )
+                        if len(session.chat_history) > MAX_STORED_HISTORY_MESSAGES:
+                            del session.chat_history[:-MAX_STORED_HISTORY_MESSAGES]
                     await emit(
                         WsErrorEvent(
                             code="max_turns_reached",

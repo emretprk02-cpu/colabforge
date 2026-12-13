@@ -494,6 +494,7 @@ async def deploy_model(
                 session.active_model_id = spec.id
                 session.llama_server_url = llama_url
                 session.llama_server_healthy = True
+                session.last_remote_llama_health_ts = time.time()
                 session.last_activity_ts = time.time()
                 session.warning_active = False
                 if session.runtime_state == "warning_25m":

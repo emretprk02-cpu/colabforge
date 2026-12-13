@@ -843,9 +843,38 @@ class ColabBridge:
                 "arguments": arguments,
             },
         }
+        max_429_retries = 2
+        resp: Optional[httpx.Response] = None
         async with managed_http_client(self._http_client, timeout=timeout_seconds) as client:
-            resp = await client.post(target_url, headers=headers, json=payload)
+            for attempt in range(max_429_retries + 1):
+                resp = await client.post(target_url, headers=headers, json=payload)
+                if resp.status_code != 429:
+                    break
+                if attempt < max_429_retries:
+                    retry_after_raw = resp.headers.get("Retry-After")
+                    delay = 3.0 * (2**attempt)
+                    if retry_after_raw is not None:
+                        try:
+                            parsed_delay = float(retry_after_raw.strip())
+                            if math.isfinite(parsed_delay):
+                                delay = max(1.0, min(15.0, parsed_delay))
+                        except ValueError:
+                            pass
+                    logger.warning(
+                        "Colab MCP returned HTTP 429 for %s (attempt %s/%s); retrying in %.1fs",
+                        tool_name,
+                        attempt + 1,
+                        max_429_retries + 1,
+                        delay,
+                    )
+                    await self._sleep_fn(delay)
 
+        assert resp is not None
+        if resp.status_code == 429:
+            raise ColabBridgeError(
+                "Google Colab dakikalık istek sınırına (HTTP 429) ulaşıldı; "
+                f"birkaç saniye bekleyip tekrar deneyin. Detay: {resp.text[:300]}"
+            )
         if resp.status_code >= 400:
             raise ColabBridgeError(
                 f"Colab MCP endpoint {target_url} returned HTTP {resp.status_code}: {resp.text[:300]}"

@@ -94,6 +94,8 @@ class SessionData:
         self.active_model_id: Optional[str] = active_model_id
         self.llama_server_healthy: bool = llama_server_healthy
         self.llama_server_url: str = llama_server_url
+        self.last_remote_llama_health_ts: float = 0.0
+        self.chat_history: list[dict[str, str]] = []
         self.last_activity_ts: float = last_activity_ts if last_activity_ts is not None else now
         self.warning_active: bool = warning_active
         self.runtime_message: Optional[str] = runtime_message

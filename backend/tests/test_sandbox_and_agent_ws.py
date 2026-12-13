@@ -918,3 +918,98 @@ async def test_run_prompt_clears_warning_and_touches_remote_activity_on_turn_one
     assert len(bridge.touched) == 1
     assert bridge.touched[0][0] == "rt-ws-warn"
 
+
+@pytest.mark.asyncio
+async def test_agent_engine_session_chat_history_and_trimming() -> None:
+    from app.services.agent_engine import MAX_CHAT_HISTORY_CHARS, _build_trimmed_history
+
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        llama_server_base_url="http://127.0.0.1:8080",
+    )
+    seen_payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://127.0.0.1:8080/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_payloads.append(body)
+            reply = f"Reply #{len(seen_payloads)}"
+            sse = (
+                f'data: {{"choices":[{{"delta":{{"content":{json.dumps(reply)}}}}}]}}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode("utf-8"))
+        return httpx.Response(404)
+
+    engine = AgentEngine(
+        settings=settings,
+        colab_bridge=ColabBridge(settings=settings),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    session = SessionData(
+        session_id="sid-history",
+        user=UserProfile(id="u-hist", email="hist@example.com", name="Hist"),
+        access_token="tok",
+    )
+
+    async def emit(_ev: BaseModel) -> None:
+        return None
+
+    async def approve_all(req: ToolApprovalRequestEvent) -> ToolApprovalResponseEvent:
+        return ToolApprovalResponseEvent(request_id=req.request_id, approved=True)
+
+    await engine.run_prompt(
+        session=session,
+        prompt_event=UserPromptEvent(
+            prompt="First question",
+            model_id="qwen2.5-coder-7b-q4_k_m",
+            thinking_mode=False,
+            autonomy_mode="autonomous",
+        ),
+        emit=emit,
+        request_approval=approve_all,
+    )
+    assert session.chat_history == [
+        {"role": "user", "content": "First question"},
+        {"role": "assistant", "content": "Reply #1"},
+    ]
+
+    await engine.run_prompt(
+        session=session,
+        prompt_event=UserPromptEvent(
+            prompt="Second question",
+            model_id="qwen2.5-coder-7b-q4_k_m",
+            thinking_mode=False,
+            autonomy_mode="autonomous",
+        ),
+        emit=emit,
+        request_approval=approve_all,
+    )
+    assert len(seen_payloads) == 2
+    second_messages = seen_payloads[1]["messages"]
+    assert isinstance(second_messages, list)
+    assert second_messages[0]["role"] == "system"
+    assert second_messages[1:] == [
+        {"role": "user", "content": "First question"},
+        {"role": "assistant", "content": "Reply #1"},
+        {"role": "user", "content": "Second question"},
+    ]
+
+    # Verify _build_trimmed_history respects MAX_CHAT_HISTORY_CHARS and chronological order
+    big_chunk = "x" * 15_000
+    raw_history = [
+        {"role": "user", "content": f"old-{big_chunk}"},
+        {"role": "assistant", "content": f"mid-{big_chunk}"},
+        {"role": "user", "content": "recent-user"},
+        {"role": "assistant", "content": "recent-assistant"},
+    ]
+    trimmed = _build_trimmed_history(raw_history)
+    assert sum(len(m["content"]) for m in trimmed) <= MAX_CHAT_HISTORY_CHARS
+    assert trimmed[-2:] == [
+        {"role": "user", "content": "recent-user"},
+        {"role": "assistant", "content": "recent-assistant"},
+    ]
+    assert len(trimmed) == 3
+
+

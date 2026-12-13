@@ -1877,3 +1877,130 @@ def test_start_runtime_failure_after_cleanup_reconciles_status_and_external_runt
     assert retried.status_code == 200
     assert retried.json()["state"] == "running"
     assert retried.json()["gpu"]["name"] == "Tesla T4"
+
+
+def test_runtime_status_caches_remote_llama_health_for_120s() -> None:
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        llama_server_base_url="http://127.0.0.1:19995",
+    )
+    store = SessionStore(secret_key=settings.session_secret_key)
+    session = store.create_session(
+        user=UserProfile(id="u-cache", email="cache@example.com", name="Cache"),
+        access_token="ya29.cache-token",
+    )
+    session.runtime_session_id = "runtimes/rt-cache/sessions/s1"
+    session.runtime_state = "running"
+    session.active_model_id = "qwen2.5-coder-7b-q4_k_m"
+    session.llama_server_healthy = False
+    session.last_remote_llama_health_ts = 0.0
+
+    remote_health_calls = 0
+
+    class CountingBridge(ColabBridge):
+        async def check_llama_server_health(self, base_url: str) -> bool:
+            return False
+
+        async def check_remote_llama_health(
+            self,
+            *,
+            access_token: str,
+            runtime_session_id: str,
+            runtime_endpoint: str | None = None,
+            host: str = "127.0.0.1",
+            port: int = 8080,
+        ) -> bool:
+            nonlocal remote_health_calls
+            remote_health_calls += 1
+            return True
+
+    bridge = CountingBridge(settings=settings)
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    first = client.get("/runtime/status")
+    assert first.status_code == 200
+    assert first.json()["llama_server_healthy"] is True
+    assert remote_health_calls == 1
+    assert session.last_remote_llama_health_ts > 0.0
+
+    # Immediate second poll uses 120s cache without calling check_remote_llama_health again
+    second = client.get("/runtime/status")
+    assert second.status_code == 200
+    assert second.json()["llama_server_healthy"] is True
+    assert remote_health_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_colab_bridge_call_mcp_tool_retries_on_http_429() -> None:
+    from app.services.colab_bridge import ColabBridgeError
+
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+    )
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    # 1) 429 with Retry-After -> 200 succeeds on retry
+    attempts = 0
+
+    def retry_then_ok_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        body = json.loads(request.content.decode("utf-8"))
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "4"}, text="Too Many Requests")
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": body["id"], "result": {"runtimes": []}},
+        )
+
+    bridge_ok = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(retry_then_ok_handler)),
+        sleep_fn=fake_sleep,
+    )
+    res = await bridge_ok._call_mcp_tool(
+        tool_name="list_runtimes",
+        arguments={},
+        access_token="ya29.test",
+    )
+    assert res == {"runtimes": []}
+    assert attempts == 2
+    assert sleep_delays == [4.0]
+
+    # 2) Persistent 429 exhausts retries and raises clear Turkish + HTTP 429 error
+    sleep_delays.clear()
+    always_429_attempts = 0
+
+    def always_429_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal always_429_attempts
+        always_429_attempts += 1
+        return httpx.Response(429, text="Quota exceeded")
+
+    bridge_429 = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(always_429_handler)),
+        sleep_fn=fake_sleep,
+    )
+    with pytest.raises(ColabBridgeError) as exc_info:
+        await bridge_429._call_mcp_tool(
+            tool_name="list_runtimes",
+            arguments={},
+            access_token="ya29.test",
+        )
+    assert always_429_attempts == 3
+    assert sleep_delays == [3.0, 6.0]
+    err_msg = str(exc_info.value)
+    assert "HTTP 429" in err_msg
+    assert "Google Colab dakikalık istek sınırına" in err_msg
+
