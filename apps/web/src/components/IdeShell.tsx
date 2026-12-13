@@ -180,9 +180,9 @@ export function IdeShell() {
       />
 
       <div className="min-h-0 flex-1">
-        <PanelGroup direction="horizontal" autoSaveId="colab-ide-main-layout">
+        <PanelGroup direction="horizontal" autoSaveId="colab-ide-main-layout-v2">
           {/* Left Panel: Profile, Drive Notebooks, Dynamic VRAM Model Catalog */}
-          <Panel defaultSize={22} minSize={15} maxSize={36}>
+          <Panel defaultSize={22} minSize={15} maxSize={34}>
             <LeftSidebar
               onRefreshNotebooks={() => void refreshNotebooks()}
               onOpenNotebook={(id) => void openNotebook(id)}
@@ -200,19 +200,19 @@ export function IdeShell() {
 
           <PanelResizeHandle className="w-px bg-[#27272a]/80" />
 
-          {/* Center Panel: Live Cells, Monaco Diff Editor, Live Terminal */}
+          {/* Center Panel: Agent Chat, <think> Accordion, Autonomy, Approve/Deny */}
           <Panel defaultSize={48} minSize={30}>
-            <CenterWorkspace onRespondApproval={handleRespondApproval} />
-          </Panel>
-
-          <PanelResizeHandle className="w-px bg-[#27272a]/80" />
-
-          {/* Right Panel: Agent Chat, <think> Accordion, Autonomy, Approve/Deny */}
-          <Panel defaultSize={30} minSize={20} maxSize={45}>
             <RightAgentPanel
               onSendPrompt={handleSendPrompt}
               onRespondApproval={handleRespondApproval}
             />
+          </Panel>
+
+          <PanelResizeHandle className="w-px bg-[#27272a]/80" />
+
+          {/* Right Panel: Live Cells, Monaco Diff Editor, Live Terminal */}
+          <Panel defaultSize={30} minSize={20} maxSize={48}>
+            <CenterWorkspace onRespondApproval={handleRespondApproval} />
           </Panel>
         </PanelGroup>
       </div>
