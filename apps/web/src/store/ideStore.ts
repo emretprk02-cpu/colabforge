@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { detectInitialLocale, type UiLocale } from "@/lib/i18n";
 import type {
   AssistantMessageEvent,
   AutonomyMode,
@@ -95,6 +96,10 @@ export interface ResolvedApproval {
 }
 
 interface IdeState {
+  // UI Locale (persists across resetSessionState)
+  locale: UiLocale;
+  localeInitialized: boolean;
+
   // Auth
   user: UserProfile | null;
   authLoading: boolean;
@@ -161,6 +166,9 @@ interface IdeState {
   resolvedApprovals: Record<string, ResolvedApproval>;
 
   // Actions
+  setLocale: (locale: UiLocale) => void;
+  initLocaleFromBrowser: () => void;
+
   setUser: (user: UserProfile | null) => void;
   setAuthLoading: (loading: boolean) => void;
   setAuthError: (error: string | null) => void;
@@ -310,6 +318,9 @@ function finalizePriorAssistantTurns(
 }
 
 export const useIdeStore = create<IdeState>((set) => ({
+  locale: "tr",
+  localeInitialized: false,
+
   user: null,
   authLoading: true,
   authError: null,
@@ -365,6 +376,14 @@ export const useIdeStore = create<IdeState>((set) => ({
   messages: [],
   pendingApprovals: [],
   resolvedApprovals: {},
+
+  setLocale: (locale) => set({ locale, localeInitialized: true }),
+  initLocaleFromBrowser: () =>
+    set((state) =>
+      state.localeInitialized
+        ? state
+        : { locale: detectInitialLocale(), localeInitialized: true }
+    ),
 
   setUser: (user) =>
     set((state) => ({

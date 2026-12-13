@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect } from "react";
 import Image from "next/image";
 import {
   AlertTriangle,
@@ -13,6 +14,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
+import { getMessages } from "@/lib/i18n";
 import { useIdeStore } from "@/store/ideStore";
 import { cn, formatCountdown } from "@/lib/utils";
 import type { RuntimeShape, RuntimeVariant } from "@/types/agent";
@@ -32,6 +34,15 @@ export function TopBar({
   onExtendTime,
   onReconnectWs,
 }: TopBarProps) {
+  const locale = useIdeStore((s) => s.locale);
+  const setLocale = useIdeStore((s) => s.setLocale);
+  const initLocaleFromBrowser = useIdeStore((s) => s.initLocaleFromBrowser);
+  const msg = getMessages(locale);
+
+  useEffect(() => {
+    initLocaleFromBrowser();
+  }, [initLocaleFromBrowser]);
+
   const runtime = useIdeStore((s) => s.runtime);
   const runtimeSpecs = useIdeStore((s) => s.runtimeSpecs);
   const runtimeSpecsLoading = useIdeStore((s) => s.runtimeSpecsLoading);
@@ -151,10 +162,10 @@ export function TopBar({
             }
             title={
               wsStatus === "connected"
-                ? "WebSocket bağlı (/ws/agent)"
+                ? msg.topBar.wsConnectedTooltip
                 : wsStatus === "connecting"
-                  ? "WebSocket bağlanıyor..."
-                  : "WebSocket yeniden bağlan"
+                  ? msg.topBar.wsConnectingTooltip
+                  : msg.topBar.wsReconnectTooltip
             }
             className={cn(
               "flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition",
@@ -168,13 +179,15 @@ export function TopBar({
             {wsStatus === "connected" ? (
               <>
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                <span>Canlı</span>
+                <span>{msg.topBar.wsLive}</span>
               </>
             ) : (
               <>
                 <WifiOff className="h-3 w-3" />
                 <span>
-                  {wsStatus === "connecting" ? "Bağlanıyor" : "WS Koptu"}
+                  {wsStatus === "connecting"
+                    ? msg.topBar.wsConnecting
+                    : msg.topBar.wsDisconnected}
                 </span>
               </>
             )}
@@ -205,7 +218,11 @@ export function TopBar({
               )}
             />
             <span className="font-medium text-zinc-200">
-              {gpu ? gpu.name : isRunning ? "Colab CPU" : "GPU Bağlı Değil"}
+              {gpu
+                ? gpu.name
+                : isRunning
+                  ? "Colab CPU"
+                  : msg.topBar.gpuNotConnected}
             </span>
             {gpu ? (
               <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
@@ -243,7 +260,7 @@ export function TopBar({
             <>
               <span className="hidden h-3.5 w-px bg-white/10 md:block" />
               <div
-                title={`Gerçek ölçülen sistem RAM (/proc/meminfo): ${systemRamTotalGb.toFixed(2)} GB`}
+                title={`${msg.topBar.ramTooltipPrefix} ${systemRamTotalGb.toFixed(2)} GB`}
                 className="hidden items-center gap-1.5 truncate font-mono text-[11px] text-zinc-300 md:flex"
               >
                 <span className="text-zinc-500">RAM</span>
@@ -258,7 +275,7 @@ export function TopBar({
 
           {/* 30:00 Watchdog Countdown */}
           <div
-            title="30 Dakikalık Otomatik GPU Koruma Sayacı"
+            title={msg.topBar.watchdogTooltip}
             className={cn(
               "flex items-center gap-1.5 font-mono text-xs font-medium tabular-nums transition-colors",
               countdownTone
@@ -272,8 +289,8 @@ export function TopBar({
             type="button"
             onClick={onRefreshRuntime}
             disabled={runtimeBusy || runtimeSpecsLoading}
-            title="GPU durumunu ve kullanılabilir Colab seçeneklerini yenile"
-            aria-label="GPU durumunu ve seçeneklerini yenile"
+            title={msg.topBar.refreshTooltip}
+            aria-label={msg.topBar.refreshAriaLabel}
             className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-50"
           >
             <RefreshCw
@@ -283,6 +300,40 @@ export function TopBar({
               )}
             />
           </button>
+
+          {/* Compact TR | EN Toggle */}
+          <div
+            role="group"
+            aria-label={msg.topBar.languageToggleAriaLabel}
+            className="flex items-center rounded-md border border-white/10 bg-white/[0.03] p-0.5 text-[10px] font-semibold"
+          >
+            <button
+              type="button"
+              onClick={() => setLocale("tr")}
+              aria-pressed={locale === "tr"}
+              className={cn(
+                "rounded px-1.5 py-0.5 transition",
+                locale === "tr"
+                  ? "bg-white/[0.12] text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200"
+              )}
+            >
+              TR
+            </button>
+            <button
+              type="button"
+              onClick={() => setLocale("en")}
+              aria-pressed={locale === "en"}
+              className={cn(
+                "rounded px-1.5 py-0.5 transition",
+                locale === "en"
+                  ? "bg-white/[0.12] text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200"
+              )}
+            >
+              EN
+            </button>
+          </div>
         </div>
 
         {/* Right: GPU & High-RAM Spec Selector + Start / Stop Runtime Controls */}
@@ -290,13 +341,13 @@ export function TopBar({
           <div
             title={
               isGpuSelectorLocked
-                ? "GPU değiştirmek için önce oturumu durdurun"
-                : "~ değerler Colab'ın yayınladığı yaklaşık değerlerdir; oturum açılınca gerçek değerler ölçülür."
+                ? msg.topBar.gpuLockedTooltip
+                : msg.topBar.gpuApproxTooltip
             }
             className="relative flex items-center"
           >
             <select
-              aria-label="Colab GPU, CPU ve High-RAM Seçici"
+              aria-label={msg.topBar.gpuSelectAriaLabel}
               value={selectedSpecValue}
               onChange={(e) => handleSpecSelectChange(e.target.value)}
               disabled={isGpuSelectorLocked || selectableSpecs.length === 0}
@@ -310,14 +361,14 @@ export function TopBar({
               {selectableSpecs.length === 0 ? (
                 <option value="">
                   {runtimeSpecsLoading
-                    ? "Donanım seçenekleri yükleniyor..."
-                    : "Donanım Profili Bekleniyor"}
+                    ? msg.topBar.specsLoading
+                    : msg.topBar.specsWaiting}
                 </option>
               ) : (
                 <>
                   {!selectedSpecValue && (
                     <option value="" disabled className="bg-[#11151c] text-zinc-400">
-                      Uygun donanım bulunamadı
+                      {msg.topBar.noEligibleHardware}
                     </option>
                   )}
                   {selectableSpecs.map((spec) => {
@@ -329,7 +380,9 @@ export function TopBar({
                         disabled={!spec.eligible}
                         className="bg-[#11151c] text-zinc-100"
                       >
-                        {spec.eligible ? spec.label : `${spec.label} (Kilitli)`}
+                        {spec.eligible
+                          ? spec.label
+                          : `${spec.label} ${msg.topBar.lockedSuffix}`}
                       </option>
                     );
                   })}
@@ -347,7 +400,9 @@ export function TopBar({
             >
               <Play className="h-3.5 w-3.5 fill-current" />
               <span>
-                {isStartingOrStopping ? "Başlatılıyor..." : "Oturumu Başlat"}
+                {isStartingOrStopping
+                  ? msg.topBar.starting
+                  : msg.topBar.startRuntime}
               </span>
             </button>
           ) : (
@@ -359,7 +414,9 @@ export function TopBar({
             >
               <Square className="h-3 w-3 fill-current" />
               <span>
-                {isStopping || runtimeBusy ? "Durduruluyor..." : "Oturumu Durdur"}
+                {isStopping || runtimeBusy
+                  ? msg.topBar.stopping
+                  : msg.topBar.stopRuntime}
               </span>
             </button>
           )}
@@ -375,16 +432,16 @@ export function TopBar({
           <div className="flex flex-wrap items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
             <span>
-              Başka bir tarayıcıda veya harici oturumda{" "}
+              {msg.topBar.extBannerPrefix}{" "}
               <strong className="font-semibold text-amber-200">
-                {externalRuntimes.length} açık Colab çalışma zamanı
+                {msg.topBar.extBannerCountLabel(externalRuntimes.length)}
               </strong>{" "}
-              algılandı ({externalRuntimes.map((rt) => rt.label).join(", ")}).
-              Buradan yeni bir oturum başlatırsanız mevcut harici oturum{" "}
+              {msg.topBar.extBannerDetectedPrefix} (
+              {externalRuntimes.map((rt) => rt.label).join(", ")}).{" "}
               <code className="rounded bg-amber-950/60 px-1 py-0.5 font-mono text-[11px] text-amber-200">
                 delete_runtime
               </code>{" "}
-              ile kapatılacaktır.
+              {msg.topBar.extBannerDeleteSuffix}
             </span>
           </div>
         </div>
@@ -401,10 +458,11 @@ export function TopBar({
             <span>
               {idleWarning?.message ??
                 runtime?.message ??
-                "25 dakikadır etkinlik algılanmadı. GPU çalışma zamanı 30. dakikada otomatik kapatılacak."}
+                msg.topBar.idleWarningFallback}
             </span>
             <span className="rounded border border-amber-400/40 bg-amber-950/60 px-1.5 py-0.5 font-mono text-[11px] font-bold tabular-nums text-amber-300">
-              Kalan: {formatCountdown(idleWarning?.remaining_seconds ?? remainingSeconds)}
+              {msg.topBar.remainingPrefix}{" "}
+              {formatCountdown(idleWarning?.remaining_seconds ?? remainingSeconds)}
             </span>
           </div>
           <button
@@ -414,7 +472,9 @@ export function TopBar({
             className="flex items-center gap-1.5 rounded-md border border-amber-300/60 bg-amber-400 px-3 py-1 text-xs font-bold text-zinc-950 shadow-sm transition hover:bg-amber-300 disabled:opacity-60"
           >
             <Clock className="h-3.5 w-3.5" />
-            <span>{extendingTime ? "Uzatılıyor..." : "Süreyi Uzat"}</span>
+            <span>
+              {extendingTime ? msg.topBar.extending : msg.topBar.extendTime}
+            </span>
           </button>
         </div>
       )}
@@ -428,17 +488,17 @@ export function TopBar({
           <div className="flex flex-wrap items-center gap-2">
             <PowerOff className="h-4 w-4 shrink-0 text-rose-400" />
             <span className="font-semibold text-rose-100">
-              GPU Oturumu 30. Dakikada Otomatik Kapatıldı:
+              {msg.topBar.autoClosedTitle}
             </span>
             <span>{autoClosedNotice.reason}</span>
             {autoClosedNotice.saved_notebook_path && (
               <span className="rounded bg-[#0b0d10] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
-                Defter: {autoClosedNotice.saved_notebook_path}
+                {msg.topBar.notebookLabel} {autoClosedNotice.saved_notebook_path}
               </span>
             )}
             {autoClosedNotice.saved_log_path && (
               <span className="rounded bg-[#0b0d10] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
-                Log: {autoClosedNotice.saved_log_path}
+                {msg.topBar.logLabel} {autoClosedNotice.saved_log_path}
               </span>
             )}
           </div>
@@ -446,7 +506,7 @@ export function TopBar({
             type="button"
             onClick={dismissAutoClosedNotice}
             className="rounded p-1 text-rose-300 hover:bg-rose-500/20"
-            aria-label="Kapat"
+            aria-label={msg.common.close}
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -467,7 +527,7 @@ export function TopBar({
             type="button"
             onClick={() => setRuntimeError(null)}
             className="rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
-            aria-label="Hata bildirimini kapat"
+            aria-label={msg.topBar.dismissErrorAriaLabel}
           >
             <X className="h-3.5 w-3.5" />
           </button>

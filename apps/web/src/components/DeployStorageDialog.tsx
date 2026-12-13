@@ -10,6 +10,8 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { getMessages } from "@/lib/i18n";
+import { useIdeStore } from "@/store/ideStore";
 import { cn } from "@/lib/utils";
 import type { ModelCatalogEntry, StorageTarget } from "@/types/agent";
 
@@ -19,19 +21,14 @@ interface DeployStorageDialogProps {
   onConfirm: (storageTarget: StorageTarget, rememberForSession: boolean) => void;
 }
 
-const DRIVE_BENEFITS: readonly string[] = [
-  "Bir sonraki oturumda Hugging Face'ten yeniden indirme yok; Drive → Colab kopyası Google'ın kendi ağında çok daha hızlıdır.",
-  "30 dakikalık otomatik kapanma veya Colab runtime sıfırlanması sonrası model kaybolmaz.",
-  "Hugging Face hız sınırlarına ve geçici kesintilerine takılmazsın.",
-  "Farklı GPU'larda (T4 / L4 / A100) aynı Drive kopyası yeniden kullanılır.",
-  "Model yine Colab yerel NVMe'den (/content/models) çalışır; çıkarım hızında kayıp olmaz.",
-];
-
 export function DeployStorageDialog({
   model,
   onClose,
   onConfirm,
 }: DeployStorageDialogProps) {
+  const locale = useIdeStore((s) => s.locale);
+  const msg = getMessages(locale);
+
   const [selectedTarget, setSelectedTarget] =
     useState<StorageTarget>("nvme_and_gdrive");
   const [rememberForSession, setRememberForSession] = useState(false);
@@ -141,20 +138,20 @@ export function DeployStorageDialog({
               id="deploy-storage-dialog-title"
               className="text-base font-semibold tracking-tight text-zinc-100"
             >
-              Model nereye kaydedilsin?
+              {msg.deployDialog.title}
             </h2>
             <p className="mt-1 text-xs text-zinc-400">
               <span className="font-semibold text-zinc-200">{model.name}</span>{" "}
               <span className="font-mono text-zinc-400">
                 ({model.model_weight_gb.toFixed(2)} GB)
               </span>{" "}
-              modelini başlatmadan önce depolama tercihini seç.
+              {msg.deployDialog.subtitleSuffix}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Diyaloğu kapat"
+            aria-label={msg.deployDialog.closeAriaLabel}
             className="rounded-md p-1.5 text-zinc-400 transition hover:bg-[#1c222e] hover:text-zinc-100"
           >
             <X className="h-4 w-4" />
@@ -164,7 +161,7 @@ export function DeployStorageDialog({
         {/* Options */}
         <div
           role="radiogroup"
-          aria-label="Model depolama seçimi"
+          aria-label={msg.deployDialog.radioGroupAriaLabel}
           onKeyDown={handleRadioGroupKeyDown}
           className="space-y-3 p-5"
         >
@@ -198,11 +195,11 @@ export function DeployStorageDialog({
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-zinc-100">
-                      NVMe + Google Drive Önbelleği
+                      {msg.deployDialog.nvmeAndDriveTitle}
                     </span>
                     <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                       <Sparkles className="h-2.5 w-2.5" />
-                      Kalıcı · Tekrar kullanım için önerilir
+                      {msg.deployDialog.nvmeAndDriveBadge}
                     </span>
                   </div>
                 </div>
@@ -219,7 +216,7 @@ export function DeployStorageDialog({
             </div>
 
             <ul className="mt-3 space-y-1.5 pl-1">
-              {DRIVE_BENEFITS.map((benefit) => (
+              {msg.deployDialog.driveBenefits.map((benefit) => (
                 <li
                   key={benefit}
                   className="flex items-start gap-2 text-xs text-zinc-300"
@@ -233,16 +230,15 @@ export function DeployStorageDialog({
             <div className="mt-3 flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
               <span>
-                Google Drive kotandan{" "}
+                {msg.deployDialog.driveQuotaPrefix}{" "}
                 <strong className="font-mono">
                   {model.model_weight_gb.toFixed(2)} GB
                 </strong>{" "}
-                kullanır (ücretsiz hesapta toplam 15 GB). İlk kayıt ek yükleme
-                süresi ister. Dosya Drive&apos;da{" "}
+                {msg.deployDialog.driveQuotaMiddle}{" "}
                 <code className="rounded bg-[#0b0d10] px-1 py-0.5 text-[10px] text-amber-100">
                   Colab Agent IDE Models
                 </code>{" "}
-                klasörüne kaydedilir.
+                {msg.deployDialog.driveQuotaSuffix}
               </span>
             </div>
           </button>
@@ -277,11 +273,11 @@ export function DeployStorageDialog({
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-zinc-100">
-                      Sadece Colab NVMe
+                      {msg.deployDialog.nvmeOnlyTitle}
                     </span>
                     <span className="inline-flex items-center gap-1 rounded border border-[#27272a] bg-[#161b24] px-1.5 py-0.5 text-[10px] font-semibold text-zinc-300">
                       <Zap className="h-2.5 w-2.5 text-sky-400" />
-                      Hızlı · Geçici
+                      {msg.deployDialog.nvmeOnlyBadge}
                     </span>
                   </div>
                 </div>
@@ -298,9 +294,7 @@ export function DeployStorageDialog({
             </div>
 
             <p className="mt-2 text-xs leading-relaxed text-zinc-400">
-              En hızlı yükleme. Oturum kapanınca (veya 30 dk watchdog GPU&apos;yu
-              kapatınca) model silinir; bir sonraki oturumda Hugging Face&apos;ten
-              yeniden indirilir.
+              {msg.deployDialog.nvmeOnlyDesc}
             </p>
           </button>
 
@@ -312,7 +306,7 @@ export function DeployStorageDialog({
               onChange={(event) => setRememberForSession(event.target.checked)}
               className="h-3.5 w-3.5 rounded border-[#27272a] bg-[#0b0d10] accent-sky-500"
             />
-            <span>Bu oturum boyunca seçimimi hatırla</span>
+            <span>{msg.deployDialog.rememberForSession}</span>
           </label>
         </div>
 
@@ -323,14 +317,14 @@ export function DeployStorageDialog({
             onClick={onClose}
             className="rounded-md border border-[#27272a] bg-[#0b0d10] px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100"
           >
-            İptal
+            {msg.deployDialog.cancel}
           </button>
           <button
             type="button"
             onClick={() => onConfirm(selectedTarget, rememberForSession)}
             className="rounded-md border border-sky-500/50 bg-sky-500 px-4 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400"
           >
-            İndir &amp; Başlat
+            {msg.deployDialog.confirm}
           </button>
         </div>
       </div>

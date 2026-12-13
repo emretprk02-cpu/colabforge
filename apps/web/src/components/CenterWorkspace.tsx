@@ -19,19 +19,26 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { getMessages } from "@/lib/i18n";
 import { useIdeStore } from "@/store/ideStore";
 import { cn, formatDurationMs, formatTimeOnly } from "@/lib/utils";
 import type { NotebookCell } from "@/types/agent";
+
+function MonacoDiffLoadingFallback() {
+  const locale = useIdeStore((s) => s.locale);
+  const msg = getMessages(locale);
+  return (
+    <div className="flex h-full items-center justify-center bg-[#0b0d10] text-xs text-zinc-400">
+      {msg.centerWorkspace.monacoLoading}
+    </div>
+  );
+}
 
 const MonacoDiffPane = dynamic(
   () => import("@/components/MonacoDiffPane").then((mod) => mod.MonacoDiffPane),
   {
     ssr: false,
-    loading: () => (
-      <div className="flex h-full items-center justify-center bg-[#0b0d10] text-xs text-zinc-400">
-        Monaco Diff Editor hazırlanıyor...
-      </div>
-    ),
+    loading: () => <MonacoDiffLoadingFallback />,
   }
 );
 
@@ -92,11 +99,13 @@ function NotebookCellCard({
   index,
   selected,
   onSelect,
+  activeContextLabel,
 }: {
   cell: NotebookCell;
   index: number;
   selected: boolean;
   onSelect: () => void;
+  activeContextLabel: string;
 }) {
   const parsedOutputs = useMemo(
     () =>
@@ -137,7 +146,7 @@ function NotebookCellCard({
           </div>
           {selected && (
             <span className="rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-medium text-zinc-200">
-              Aktif Bağlam
+              {activeContextLabel}
             </span>
           )}
         </div>
@@ -175,6 +184,9 @@ function NotebookCellCard({
 }
 
 function TerminalPane() {
+  const locale = useIdeStore((s) => s.locale);
+  const msg = getMessages(locale);
+
   const terminalEntries = useIdeStore((s) => s.terminalEntries);
   const clearTerminal = useIdeStore((s) => s.clearTerminal);
   const [onlyErrors, setOnlyErrors] = useState(false);
@@ -204,7 +216,7 @@ function TerminalPane() {
         <div className="flex items-center gap-2">
           <TerminalIcon className="h-3.5 w-3.5 text-zinc-400" />
           <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
-            Canlı Terminal
+            {msg.centerWorkspace.liveTerminal}
           </span>
           <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
             {visibleEntries.length}
@@ -222,12 +234,12 @@ function TerminalPane() {
                 : "bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
             )}
           >
-            Sadece Hatalar
+            {msg.centerWorkspace.onlyErrors}
           </button>
           <button
             type="button"
             onClick={clearTerminal}
-            title="Terminali temizle"
+            title={msg.centerWorkspace.clearTerminalTooltip}
             className="rounded p-1 text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -238,7 +250,7 @@ function TerminalPane() {
       <div className="min-h-0 flex-1 overflow-y-auto p-3 font-mono text-xs">
         {visibleEntries.length === 0 ? (
           <div className="flex h-full items-center justify-center text-zinc-600">
-            Henüz terminal çıktısı yok. Hücre çalıştırıldığında stdout/stderr canlı akacaktır.
+            {msg.centerWorkspace.noTerminalOutput}
           </div>
         ) : (
           <div className="space-y-1.5">
@@ -302,6 +314,9 @@ function TerminalPane() {
 }
 
 export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
+  const locale = useIdeStore((s) => s.locale);
+  const msg = getMessages(locale);
+
   const activeCenterTab = useIdeStore((s) => s.activeCenterTab);
   const setActiveCenterTab = useIdeStore((s) => s.setActiveCenterTab);
   const splitTerminalOpen = useIdeStore((s) => s.splitTerminalOpen);
@@ -349,7 +364,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
               <div className="mb-2 flex items-center gap-2">
                 <span className="h-2 w-2 rounded-full bg-sky-400" />
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
-                  Canlı Ajan Hücre Akışı ({liveExecutions.length})
+                  {msg.centerWorkspace.liveAgentCellStream} ({liveExecutions.length})
                 </h3>
               </div>
 
@@ -376,7 +391,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
                           <XCircle className="h-3.5 w-3.5 text-rose-400" />
                         )}
                         <span className="font-mono font-semibold text-zinc-100">
-                          Hücre #{exec.cell_index}
+                          {msg.centerWorkspace.cellLabel} #{exec.cell_index}
                         </span>
                         <span className="font-mono text-[10px] text-zinc-500">
                           {exec.execution_id}
@@ -440,7 +455,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
           {notebookContentLoading ? (
             <div className="flex items-center justify-center gap-2 py-16 text-xs text-zinc-400">
               <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
-              <span>Defter hücreleri Google Drive&apos;dan yükleniyor...</span>
+              <span>{msg.centerWorkspace.loadingNotebookCells}</span>
             </div>
           ) : activeNotebook ? (
             <div className="space-y-3">
@@ -452,13 +467,13 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
                   </h3>
                 </div>
                 <span className="font-mono text-[11px] text-zinc-500">
-                  {activeNotebook.cells.length} hücre
+                  {msg.centerWorkspace.cellsCount(activeNotebook.cells.length)}
                 </span>
               </div>
 
               {activeNotebook.cells.length === 0 ? (
                 <div className="rounded-lg bg-white/[0.02] p-8 text-center text-xs text-zinc-500">
-                  Bu defterde henüz hücre bulunmuyor.
+                  {msg.centerWorkspace.noCellsInNotebook}
                 </div>
               ) : (
                 activeNotebook.cells.map((cell, index) => {
@@ -470,6 +485,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
                       index={index}
                       selected={activeCellId === resolvedId}
                       onSelect={() => setActiveCellId(resolvedId)}
+                      activeContextLabel={msg.centerWorkspace.activeContext}
                     />
                   );
                 })
@@ -482,12 +498,12 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
               </div>
               <div className="max-w-sm space-y-1">
                 <p className="text-sm font-medium text-zinc-200">
-                  Canlı Hücre Akışı Hazır
+                  {msg.centerWorkspace.liveCellStreamReady}
                 </p>
                 <p className="text-xs text-zinc-500">
-                  Sol panelden bir Google Drive <span className="font-mono">.ipynb</span>{" "}
-                  defteri açın veya sağ panelden ajana bir görev göndererek canlı
-                  kod yürütme akışını izleyin.
+                  {msg.centerWorkspace.liveCellStreamEmptyPrefix}{" "}
+                  <span className="font-mono">.ipynb</span>{" "}
+                  {msg.centerWorkspace.liveCellStreamEmptySuffix}
                 </p>
               </div>
             </div>
@@ -502,7 +518,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#27272a] bg-[#11151c] px-3 py-2">
                 <div className="flex min-w-0 items-center gap-2">
                   <select
-                    aria-label="İncelenecek dosya farkını seç"
+                    aria-label={msg.centerWorkspace.selectDiffAriaLabel}
                     value={selectedDiff.id}
                     onChange={(e) => setActiveDiffId(e.target.value)}
                     className="max-w-[260px] truncate rounded border border-[#27272a] bg-[#0b0d10] px-2 py-1 font-mono text-xs text-zinc-100 focus:border-sky-500 focus:outline-none"
@@ -517,7 +533,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
                   {selectedDiff.requires_drive_protection && (
                     <span className="inline-flex items-center gap-1 rounded border border-rose-500/50 bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-300">
                       <ShieldAlert className="h-3 w-3" />
-                      /content/drive Koruması
+                      {msg.centerWorkspace.driveProtectionBadge}
                     </span>
                   )}
 
@@ -539,7 +555,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
                       className="flex items-center gap-1 rounded border border-emerald-500/50 bg-emerald-500/20 px-2.5 py-1 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/30"
                     >
                       <Check className="h-3.5 w-3.5" />
-                      Approve
+                      {msg.centerWorkspace.approve}
                     </button>
                     <button
                       type="button"
@@ -547,13 +563,13 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
                         onRespondApproval(
                           matchingPendingApproval.request_id,
                           false,
-                          "Diff incelemesinde reddedildi"
+                          msg.centerWorkspace.deniedInDiffReason
                         )
                       }
                       className="flex items-center gap-1 rounded border border-rose-500/50 bg-rose-500/20 px-2.5 py-1 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/30"
                     >
                       <X className="h-3.5 w-3.5" />
-                      Deny
+                      {msg.centerWorkspace.deny}
                     </button>
                   </div>
                 )}
@@ -574,13 +590,12 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
               </div>
               <div className="max-w-sm space-y-1">
                 <p className="text-sm font-medium text-zinc-200">
-                  Monaco Diff Editor
+                  {msg.centerWorkspace.monacoDiffTitle}
                 </p>
                 <p className="text-xs text-zinc-500">
-                  Ajan dosya değişikliği önerdiğinde (
-                  <span className="font-mono">tool_approval_request</span>),
-                  önce/sonra farkları burada yüksek kontrastlı karanlık temada
-                  açılır.
+                  {msg.centerWorkspace.monacoDiffEmptyPrefix}
+                  <span className="font-mono">tool_approval_request</span>
+                  {msg.centerWorkspace.monacoDiffEmptySuffix}
                 </p>
               </div>
             </div>
@@ -615,7 +630,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
                 activeCenterTab === "cells" ? "text-zinc-200" : "text-zinc-500"
               )}
             />
-            <span>Canlı Hücreler</span>
+            <span>{msg.centerWorkspace.tabLiveCells}</span>
             {liveExecutions.length > 0 && (
               <span className="rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
                 {liveExecutions.length}
@@ -639,7 +654,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
                 activeCenterTab === "diff" ? "text-zinc-200" : "text-zinc-500"
               )}
             />
-            <span>Diff Editor</span>
+            <span>{msg.centerWorkspace.tabDiffEditor}</span>
             {diffs.length > 0 && (
               <span className="rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
                 {diffs.length}
@@ -663,7 +678,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
                 activeCenterTab === "terminal" ? "text-zinc-200" : "text-zinc-500"
               )}
             />
-            <span>Terminal</span>
+            <span>{msg.centerWorkspace.tabTerminal}</span>
           </button>
         </div>
 
@@ -672,7 +687,7 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
           <button
             type="button"
             onClick={toggleSplitTerminal}
-            title="Alt Canlı Terminal Bölmesini Aç/Kapat"
+            title={msg.centerWorkspace.splitTerminalTooltip}
             className={cn(
               "flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition",
               splitTerminalOpen
@@ -681,7 +696,9 @@ export function CenterWorkspace({ onRespondApproval }: CenterWorkspaceProps) {
             )}
           >
             <PanelBottom className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Bölünmüş Terminal</span>
+            <span className="hidden md:inline">
+              {msg.centerWorkspace.splitTerminal}
+            </span>
           </button>
         )}
       </div>

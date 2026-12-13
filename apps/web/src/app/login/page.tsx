@@ -11,6 +11,9 @@ import {
   Sparkles,
 } from "lucide-react";
 import { ApiError, fetchMe, startGoogleLogin } from "@/lib/api";
+import { getMessages, type UiMessages } from "@/lib/i18n";
+import { useIdeStore } from "@/store/ideStore";
+import { cn } from "@/lib/utils";
 
 function GoogleIcon() {
   return (
@@ -39,27 +42,13 @@ function GoogleIcon() {
   );
 }
 
-const OAUTH_ERROR_MESSAGES: Record<string, string> = {
-  access_denied: "Google giriş izni reddedildi veya iptal edildi.",
-  invalid_state:
-    "OAuth güvenlik doğrulaması (state) başarısız oldu. Lütfen tekrar deneyin.",
-  missing_state:
-    "OAuth oturum durumu eksik veya süresi dolmuş. Lütfen tekrar deneyin.",
-  missing_code: "Google yetkilendirme kodu alınamadı. Lütfen tekrar deneyin.",
-  token_exchange_failed:
-    "Google oturum belirteci alınırken hata oluştu. Lütfen tekrar deneyin.",
-  auth_proxy_error: "Merkezi Auth Proxy doğrulama hatası oluştu.",
-  invalid_request: "Geçersiz OAuth giriş isteği.",
-  server_error: "Kimlik doğrulama sunucusunda geçici bir hata oluştu.",
-};
-
-function mapOAuthErrorCode(rawError: string | null): string | null {
+function mapOAuthErrorCode(
+  rawError: string | null,
+  t: UiMessages["login"]
+): string | null {
   if (!rawError) return null;
   const normalized = rawError.trim().toLowerCase();
-  return (
-    OAUTH_ERROR_MESSAGES[normalized] ??
-    "OAuth yetkilendirmesi tamamlanamadı. Lütfen tekrar deneyin."
-  );
+  return t.oauthErrors[normalized] ?? t.oauthFallbackError;
 }
 
 function LoginContent() {
@@ -67,15 +56,20 @@ function LoginContent() {
   const searchParams = useSearchParams();
   const oauthError = searchParams.get("error");
 
+  const locale = useIdeStore((s) => s.locale);
+  const setLocale = useIdeStore((s) => s.setLocale);
+  const initLocaleFromBrowser = useIdeStore((s) => s.initLocaleFromBrowser);
+  const msg = getMessages(locale);
+
   const [checkingSession, setCheckingSession] = useState(true);
   const [submitting, setSubmitting] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(() =>
-    mapOAuthErrorCode(oauthError)
-  );
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
-    setErrorMsg(mapOAuthErrorCode(oauthError));
-  }, [oauthError]);
+    initLocaleFromBrowser();
+  }, [initLocaleFromBrowser]);
+
+  const errorMsg = submitError ?? mapOAuthErrorCode(oauthError, msg.login);
 
   useEffect(() => {
     const handlePageShow = () => {
@@ -107,18 +101,18 @@ function LoginContent() {
 
   const handleGoogleLogin = async () => {
     setSubmitting(true);
-    setErrorMsg(null);
+    setSubmitError(null);
     try {
       const targetUrl = await startGoogleLogin();
       window.location.assign(targetUrl);
     } catch (err) {
-      const msg =
+      const detail =
         err instanceof ApiError
           ? err.detail
           : err instanceof Error
             ? err.message
-            : "Merkezi Auth Proxy giriş uç noktasına ulaşılamadı.";
-      setErrorMsg(msg);
+            : msg.login.authProxyUnreachable;
+      setSubmitError(detail);
       setSubmitting(false);
     }
   };
@@ -128,7 +122,7 @@ function LoginContent() {
       <div className="flex h-screen w-screen items-center justify-center bg-[#0b0d10]">
         <div className="flex items-center gap-3 rounded-lg border border-[#27272a] bg-[#11151c] px-5 py-3 text-sm text-zinc-300">
           <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-sky-400" />
-          Oturum doğrulanıyor...
+          {msg.login.checkingSession}
         </div>
       </div>
     );
@@ -136,6 +130,40 @@ function LoginContent() {
 
   return (
     <main className="relative flex min-h-screen w-full items-center justify-center overflow-hidden bg-[#0b0d10] px-4 py-12">
+      {/* Top-Right TR | EN Language Switcher */}
+      <div
+        role="group"
+        aria-label={msg.topBar.languageToggleAriaLabel}
+        className="absolute right-4 top-4 z-20 flex items-center rounded-md border border-[#27272a] bg-[#11151c]/90 p-0.5 text-[11px] font-semibold backdrop-blur-sm"
+      >
+        <button
+          type="button"
+          onClick={() => setLocale("tr")}
+          aria-pressed={locale === "tr"}
+          className={cn(
+            "rounded px-2 py-1 transition",
+            locale === "tr"
+              ? "bg-white/[0.12] text-zinc-100"
+              : "text-zinc-400 hover:text-zinc-200"
+          )}
+        >
+          TR
+        </button>
+        <button
+          type="button"
+          onClick={() => setLocale("en")}
+          aria-pressed={locale === "en"}
+          className={cn(
+            "rounded px-2 py-1 transition",
+            locale === "en"
+              ? "bg-white/[0.12] text-zinc-100"
+              : "text-zinc-400 hover:text-zinc-200"
+          )}
+        >
+          EN
+        </button>
+      </div>
+
       {/* Subtle architectural grid backdrop */}
       <div
         className="pointer-events-none absolute inset-0 opacity-25"
@@ -168,9 +196,7 @@ function LoginContent() {
                   v2.0
                 </span>
               </div>
-              <p className="text-xs text-zinc-400">
-                İzole GPU LLM &amp; Otonom Defter Çalışma Ortamı
-              </p>
+              <p className="text-xs text-zinc-400">{msg.login.tagline}</p>
             </div>
           </div>
         </div>
@@ -181,33 +207,36 @@ function LoginContent() {
             <Lock className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
             <span>
               <span className="font-medium text-zinc-100">
-                Merkezi Auth Proxy + PKCE S256:
+                {msg.login.featureAuthTitle}
               </span>{" "}
-              Sıfır istemci sırrı ve şifreli{" "}
-              <span className="font-mono text-zinc-100">HttpOnly</span> oturum
+              {msg.login.featureAuthBodyPrefix}{" "}
+              <span className="font-mono text-zinc-100">HttpOnly</span>{" "}
+              {msg.login.featureAuthBodySuffix}
             </span>
           </div>
           <div className="flex items-start gap-2.5 text-xs text-zinc-300">
             <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
             <span>
-              Gerçek <span className="font-mono text-zinc-100">nvidia-smi</span>{" "}
-              VRAM algılama ve Colab içi izole{" "}
+              {msg.login.featureGpuPrefix}{" "}
+              <span className="font-mono text-zinc-100">nvidia-smi</span>{" "}
+              {msg.login.featureGpuMiddle}{" "}
               <span className="font-mono text-zinc-100">llama-server</span>
             </span>
           </div>
           <div className="flex items-start gap-2.5 text-xs text-zinc-300">
             <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-violet-400" />
             <span>
-              Canlı <span className="font-mono text-zinc-100">&lt;think&gt;</span>{" "}
-              akışı, Monaco Diff inceleme ve gerçek zamanlı hücre yürütme
+              {msg.login.featureThinkPrefix}{" "}
+              <span className="font-mono text-zinc-100">&lt;think&gt;</span>{" "}
+              {msg.login.featureThinkSuffix}
             </span>
           </div>
           <div className="flex items-start gap-2.5 text-xs text-zinc-300">
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
             <span>
-              30 dakikalık Watchdog GPU koruması ve{" "}
+              {msg.login.featureWatchdogPrefix}{" "}
               <span className="font-mono text-zinc-100">/content/drive</span>{" "}
-              yazma kilidi
+              {msg.login.featureWatchdogSuffix}
             </span>
           </div>
         </div>
@@ -232,22 +261,19 @@ function LoginContent() {
         >
           <GoogleIcon />
           <span>
-            {submitting
-              ? "Auth Proxy PKCE akışına yönlendiriliyor..."
-              : "Google ile Giriş Yap"}
+            {submitting ? msg.login.redirectingPkce : msg.login.signInGoogle}
           </span>
         </button>
 
         <p className="mt-3 text-center text-[11px] leading-relaxed text-zinc-400">
-          İlk girişte Google &quot;Bu uygulama doğrulanmadı&quot; uyarısı çıkarsa
-          Gelişmiş → ColabForge&apos;a git adımıyla güvenle devam edebilirsiniz.
+          {msg.login.unverifiedHint}
         </p>
 
         {/* Security footer */}
         <div className="mt-5 flex items-center justify-between border-t border-[#27272a] pt-4 text-[11px] text-zinc-500">
           <span className="flex items-center gap-1.5">
             <Lock className="h-3.5 w-3.5 text-zinc-400" />
-            Sıfır İstemci Sırrı · HttpOnly
+            {msg.login.securityFooterLeft}
           </span>
           <span className="font-mono text-zinc-500">PKCE + Auth Proxy</span>
         </div>
@@ -261,7 +287,7 @@ export default function LoginPage() {
     <Suspense
       fallback={
         <div className="flex h-screen w-screen items-center justify-center bg-[#0b0d10] text-sm text-zinc-400">
-          Yükleniyor...
+          ...
         </div>
       }
     >

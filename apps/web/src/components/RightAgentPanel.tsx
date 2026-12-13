@@ -18,6 +18,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { getMessages } from "@/lib/i18n";
 import { useIdeStore, type AgentChatMessage } from "@/store/ideStore";
 import { cn, formatDurationMs, formatTimeOnly } from "@/lib/utils";
 import type { AutonomyMode, ToolApprovalRequestEvent } from "@/types/agent";
@@ -32,6 +33,8 @@ interface RightAgentPanelProps {
 }
 
 function ThinkingAccordion({ message }: { message: AgentChatMessage }) {
+  const locale = useIdeStore((s) => s.locale);
+  const msg = getMessages(locale);
   const [open, setOpen] = useState(true);
 
   if (!message.is_thinking && message.thinking_text.length === 0) {
@@ -62,7 +65,9 @@ function ThinkingAccordion({ message }: { message: AgentChatMessage }) {
           />
           <span className="font-mono text-zinc-400">&lt;think&gt;</span>
           <span>
-            {message.is_thinking ? "Düşünüyor..." : "Düşünme Süreci"}
+            {message.is_thinking
+              ? msg.rightAgentPanel.thinking
+              : msg.rightAgentPanel.thinkingProcess}
           </span>
         </div>
         {message.thinking_duration_ms !== null && (
@@ -76,7 +81,7 @@ function ThinkingAccordion({ message }: { message: AgentChatMessage }) {
         <div className="max-h-56 overflow-y-auto border-t border-white/[0.06] px-3 py-2 font-mono text-[11px] leading-relaxed text-zinc-400 whitespace-pre-wrap">
           {message.thinking_text || (
             <span className="italic text-zinc-600">
-              Akıl yürütme akışı bekleniyor...
+              {msg.rightAgentPanel.waitingReasoning}
             </span>
           )}
         </div>
@@ -109,6 +114,9 @@ function ApprovalCard({
   onRespond: (requestId: string, approved: boolean, reason?: string | null) => void;
   onInspectDiff: (requestId: string) => void;
 }) {
+  const locale = useIdeStore((s) => s.locale);
+  const msg = getMessages(locale);
+
   const [denyReason, setDenyReason] = useState("");
   const normalizedTargetPath = normalizePosixPath(request.target_path);
   const isDriveProtected =
@@ -140,7 +148,7 @@ function ApprovalCard({
       {isDriveProtected && (
         <div className="mb-2 flex items-center gap-1.5 rounded-md border border-rose-500/60 bg-rose-600/25 px-2 py-1 text-[11px] font-bold text-rose-100">
           <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-rose-300" />
-          <span>KRİTİK: /content/drive Koruması — Manuel Onay Zorunlu</span>
+          <span>{msg.rightAgentPanel.criticalDriveProtection}</span>
         </div>
       )}
 
@@ -174,7 +182,7 @@ function ApprovalCard({
           className="mt-2 flex items-center gap-1.5 rounded border border-white/10 bg-[#0b0d10] px-2 py-1 text-[11px] font-medium text-amber-300 transition hover:border-amber-500/40 hover:bg-amber-500/10"
         >
           <FileDiff className="h-3.5 w-3.5" />
-          <span>Monaco Diff&apos;te İncele</span>
+          <span>{msg.rightAgentPanel.inspectInDiff}</span>
         </button>
       )}
 
@@ -182,7 +190,7 @@ function ApprovalCard({
         type="text"
         value={denyReason}
         onChange={(e) => setDenyReason(e.target.value)}
-        placeholder="Opsiyonel red gerekçesi..."
+        placeholder={msg.rightAgentPanel.optionalDenyReason}
         className="mt-2.5 w-full rounded border border-white/10 bg-[#0b0d10] px-2 py-1 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none"
       />
 
@@ -193,7 +201,7 @@ function ApprovalCard({
           className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-emerald-500/50 bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/30"
         >
           <Check className="h-3.5 w-3.5" />
-          <span>Approve</span>
+          <span>{msg.rightAgentPanel.approve}</span>
         </button>
         <button
           type="button"
@@ -201,13 +209,13 @@ function ApprovalCard({
             onRespond(
               request.request_id,
               false,
-              denyReason.trim() || "Kullanıcı tarafından reddedildi"
+              denyReason.trim() || msg.rightAgentPanel.deniedByUserReason
             )
           }
           className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-rose-500/50 bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/30"
         >
           <X className="h-3.5 w-3.5" />
-          <span>Deny</span>
+          <span>{msg.rightAgentPanel.deny}</span>
         </button>
       </div>
     </div>
@@ -218,6 +226,9 @@ export function RightAgentPanel({
   onSendPrompt,
   onRespondApproval,
 }: RightAgentPanelProps) {
+  const locale = useIdeStore((s) => s.locale);
+  const msg = getMessages(locale);
+
   const modelsCatalog = useIdeStore((s) => s.modelsCatalog);
   const selectedModelId = useIdeStore((s) => s.selectedModelId);
   const setSelectedModelId = useIdeStore((s) => s.setSelectedModelId);
@@ -320,11 +331,11 @@ export function RightAgentPanel({
           <div className="flex items-center gap-1.5">
             <Sparkles className="h-4 w-4 text-zinc-400" />
             <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
-              AI Ajan
+              {msg.rightAgentPanel.aiAgent}
             </h2>
           </div>
           <span className="font-mono text-[10px] text-zinc-500">
-            Max 10 Tur
+            {msg.rightAgentPanel.maxTurns}
           </span>
         </div>
 
@@ -334,7 +345,7 @@ export function RightAgentPanel({
             htmlFor="agent-model-select"
             className="mb-1 block text-[10px] font-medium uppercase tracking-wider text-zinc-400"
           >
-            Aktif Model (Uyumlu)
+            {msg.rightAgentPanel.activeModelLabel}
           </label>
           <select
             id="agent-model-select"
@@ -345,7 +356,7 @@ export function RightAgentPanel({
           >
             {compatibleModels.length === 0 ? (
               <option value="" className="bg-[#11151c]">
-                Uyumlu model bekleniyor...
+                {msg.rightAgentPanel.waitingCompatibleModel}
               </option>
             ) : (
               compatibleModels.map((model) => (
@@ -373,7 +384,7 @@ export function RightAgentPanel({
           >
             <span className="flex items-center gap-1.5">
               <Brain className="h-3.5 w-3.5" />
-              Thinking
+              {msg.rightAgentPanel.thinkingLabel}
             </span>
             <span
               className={cn(
@@ -383,7 +394,7 @@ export function RightAgentPanel({
                   : "bg-white/[0.05] text-zinc-500"
               )}
             >
-              {thinkingMode ? "ON" : "OFF"}
+              {thinkingMode ? msg.rightAgentPanel.on : msg.rightAgentPanel.off}
             </span>
           </button>
 
@@ -401,7 +412,7 @@ export function RightAgentPanel({
               )}
             >
               <ShieldCheck className="h-3 w-3" />
-              Onaylı
+              {msg.rightAgentPanel.approvedMode}
             </button>
             <button
               type="button"
@@ -415,15 +426,14 @@ export function RightAgentPanel({
               )}
             >
               <Zap className="h-3 w-3" />
-              Tam Otonom
+              {msg.rightAgentPanel.autonomousMode}
             </button>
           </div>
         </div>
 
         {autonomyMode === "autonomous" && (
           <p className="text-[10px] leading-snug text-amber-300/80">
-            Tam Otonom aktif (/content/workspace). /content/drive yazma işlemleri her
-            zaman manuel onay ister.
+            {msg.rightAgentPanel.autonomousNotice}
           </p>
         )}
       </div>
@@ -432,7 +442,9 @@ export function RightAgentPanel({
       {pendingApprovals.length > 0 && (
         <div className="max-h-[42%] shrink-0 space-y-2 overflow-y-auto border-b border-[#27272a] bg-[#0b0d10]/70 p-3">
           <div className="flex items-center justify-between text-[11px] font-semibold text-amber-300">
-            <span>Onay Bekleyen İzinler ({pendingApprovals.length})</span>
+            <span>
+              {msg.rightAgentPanel.pendingApprovals} ({pendingApprovals.length})
+            </span>
           </div>
           {pendingApprovals.map((req) => (
             <ApprovalCard
@@ -461,7 +473,7 @@ export function RightAgentPanel({
             type="button"
             onClick={clearWsError}
             className="rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
-            aria-label="Hatayı kapat"
+            aria-label={msg.rightAgentPanel.dismissErrorAriaLabel}
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -480,38 +492,37 @@ export function RightAgentPanel({
               <Bot className="h-5 w-5" />
             </div>
             <p className="text-xs font-medium text-zinc-300">
-              Colab Ajanı Göreve Hazır
+              {msg.rightAgentPanel.agentReadyTitle}
             </p>
             <p className="text-[11px] leading-relaxed text-zinc-500">
-              Bir model başlatıp istem gönderin. Ajan{" "}
+              {msg.rightAgentPanel.agentReadyPrefix}{" "}
               <span className="font-mono text-zinc-400">&lt;think&gt;</span>{" "}
-              adımlarını canlı akıtır, hücreleri çalıştırır ve dosya değişikliklerini
-              onayınıza sunar.
+              {msg.rightAgentPanel.agentReadySuffix}
             </p>
           </div>
         ) : (
-          messages.map((msg) => (
+          messages.map((chatMsg) => (
             <div
-              key={msg.id}
+              key={chatMsg.id}
               className={cn(
                 "rounded-lg px-3 py-2.5",
-                msg.role === "user"
+                chatMsg.role === "user"
                   ? "bg-white/[0.07]"
                   : "bg-white/[0.025]"
               )}
             >
               <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] text-zinc-400">
                 <div className="flex items-center gap-1.5 font-semibold text-zinc-200">
-                  {msg.role === "user" ? (
+                  {chatMsg.role === "user" ? (
                     <>
                       <UserIcon className="h-3 w-3 text-zinc-300" />
-                      <span>Siz</span>
+                      <span>{msg.rightAgentPanel.you}</span>
                     </>
                   ) : (
                     <>
                       <Bot className="h-3 w-3 text-emerald-400" />
-                      <span>Ajan</span>
-                      {!msg.done && (
+                      <span>{msg.rightAgentPanel.agent}</span>
+                      {!chatMsg.done && (
                         <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
                       )}
                     </>
@@ -519,24 +530,25 @@ export function RightAgentPanel({
                 </div>
 
                 <div className="flex items-center gap-2 font-mono tabular-nums text-zinc-500">
-                  {msg.turn_count !== null && msg.max_turns !== null && (
+                  {chatMsg.turn_count !== null && chatMsg.max_turns !== null && (
                     <span>
-                      Tur {msg.turn_count}/{msg.max_turns}
+                      {msg.rightAgentPanel.turnLabel} {chatMsg.turn_count}/
+                      {chatMsg.max_turns}
                     </span>
                   )}
-                  <span>{formatTimeOnly(msg.timestamp)}</span>
+                  <span>{formatTimeOnly(chatMsg.timestamp)}</span>
                 </div>
               </div>
 
-              {msg.role === "assistant" && (
-                <ThinkingAccordion message={msg} />
+              {chatMsg.role === "assistant" && (
+                <ThinkingAccordion message={chatMsg} />
               )}
 
               <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-zinc-100">
-                {msg.content ||
-                  (msg.role === "assistant" && !msg.done ? (
+                {chatMsg.content ||
+                  (chatMsg.role === "assistant" && !chatMsg.done ? (
                     <span className="italic text-zinc-500">
-                      Yanıt akışı bekleniyor...
+                      {msg.rightAgentPanel.waitingResponse}
                     </span>
                   ) : null)}
               </div>
@@ -550,7 +562,9 @@ export function RightAgentPanel({
       <div className="shrink-0 border-t border-[#27272a] bg-[#0b0d10] p-3">
         {activeNotebook && (
           <div className="mb-1.5 flex items-center justify-between px-0.5 font-mono text-[10px] text-zinc-500">
-            <span className="truncate">Bağlam: {activeNotebook.name}</span>
+            <span className="truncate">
+              {msg.rightAgentPanel.contextLabel} {activeNotebook.name}
+            </span>
             {activeCellId && (
               <span className="shrink-0 text-zinc-300">
                 cell:{activeCellId.slice(0, 8)}
@@ -561,13 +575,13 @@ export function RightAgentPanel({
 
         {wsStatus === "connected" && !selectedModelId && (
           <p className="mb-2 text-[10px] text-amber-300/80">
-            İstem göndermek için sol panelden uyumlu bir model seçin veya başlatın.
+            {msg.rightAgentPanel.selectModelHint}
           </p>
         )}
 
         <div className="relative">
           <textarea
-            aria-label="Ajan istemi"
+            aria-label={msg.rightAgentPanel.promptAriaLabel}
             value={promptInput}
             onChange={(e) => setPromptInput(e.target.value)}
             onKeyDown={(e) => {
@@ -583,8 +597,8 @@ export function RightAgentPanel({
             rows={3}
             placeholder={
               wsStatus === "connected"
-                ? "Ajana talimat verin... (Gönder: Enter, Yeni satır: Shift+Enter)"
-                : "WebSocket bağlantısı bekleniyor..."
+                ? msg.rightAgentPanel.promptPlaceholderConnected
+                : msg.rightAgentPanel.promptPlaceholderDisconnected
             }
             disabled={wsStatus !== "connected"}
             className="w-full resize-none rounded-lg border border-white/10 bg-[#11151c] p-2.5 pr-11 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-white/25 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
@@ -600,8 +614,8 @@ export function RightAgentPanel({
               isStreaming ||
               pendingPromptLock
             }
-            aria-label="Mesajı gönder"
-            title="Gönder"
+            aria-label={msg.rightAgentPanel.sendAriaLabel}
+            title={msg.rightAgentPanel.sendTooltip}
             className="absolute bottom-2.5 right-2.5 flex h-7 w-7 items-center justify-center rounded-md bg-zinc-100 text-zinc-950 transition hover:bg-white disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-zinc-600"
           >
             {isStreaming || pendingPromptLock ? (

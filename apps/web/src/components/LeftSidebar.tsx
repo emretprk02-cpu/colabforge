@@ -16,6 +16,7 @@ import {
   User as UserIcon,
 } from "lucide-react";
 import { DeployStorageDialog } from "@/components/DeployStorageDialog";
+import { getMessages } from "@/lib/i18n";
 import { useIdeStore } from "@/store/ideStore";
 import { cn, formatTimestamp } from "@/lib/utils";
 import type { ModelCatalogEntry, StorageTarget } from "@/types/agent";
@@ -26,14 +27,11 @@ type ModelCategoryFilter =
   | "cybersec_systems"
   | "thinking";
 
-const MODEL_CATEGORY_TABS: {
-  id: ModelCategoryFilter;
-  label: string;
-}[] = [
-  { id: "all", label: "Tümü" },
-  { id: "uncensored", label: "Sansürsüz" },
-  { id: "cybersec_systems", label: "Siber & Sistem" },
-  { id: "thinking", label: "Thinking" },
+const MODEL_CATEGORY_IDS: ModelCategoryFilter[] = [
+  "all",
+  "uncensored",
+  "cybersec_systems",
+  "thinking",
 ];
 
 interface LeftSidebarProps {
@@ -55,6 +53,9 @@ export function LeftSidebar({
   onDeployModel,
   onLogout,
 }: LeftSidebarProps) {
+  const locale = useIdeStore((s) => s.locale);
+  const msg = getMessages(locale);
+
   const user = useIdeStore((s) => s.user);
   const subscription = useIdeStore((s) => s.subscription);
   const notebooks = useIdeStore((s) => s.notebooks);
@@ -100,7 +101,7 @@ export function LeftSidebar({
         ? "Pro"
         : subscriptionTier === "FREE"
           ? "Free"
-          : subscription?.label || "Bilinmiyor";
+          : subscription?.label || msg.leftSidebar.unknownPlan;
 
   const subscriptionBadgeClass =
     subscriptionTier === "PRO_PLUS"
@@ -113,10 +114,10 @@ export function LeftSidebar({
 
   const subscriptionTooltip =
     subscriptionTier === "UNKNOWN" || !subscription
-      ? "Colab planı belirlenemedi"
+      ? msg.leftSidebar.planUnknownTooltip
       : subscription.paid_compute_units_balance !== null
-        ? `Colab Planı: ${subscriptionLabel} · Kalan Compute Units: ${subscription.paid_compute_units_balance.toFixed(1)}`
-        : `Colab Planı: ${subscriptionLabel}`;
+        ? `${msg.leftSidebar.planLabel}: ${subscriptionLabel} · ${msg.leftSidebar.remainingComputeUnits}: ${subscription.paid_compute_units_balance.toFixed(1)}`
+        : `${msg.leftSidebar.planLabel}: ${subscriptionLabel}`;
 
   const filteredNotebooks = useMemo(() => {
     const q = notebookQuery.trim().toLowerCase();
@@ -161,7 +162,7 @@ export function LeftSidebar({
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <p className="truncate text-xs font-semibold text-zinc-100">
-                  {user?.name ?? "Google Kullanıcısı"}
+                  {user?.name ?? msg.leftSidebar.googleUserFallback}
                 </p>
                 <span
                   title={subscriptionTooltip}
@@ -182,11 +183,11 @@ export function LeftSidebar({
           <button
             type="button"
             onClick={onLogout}
-            title="Çıkış Yap"
+            title={msg.leftSidebar.logoutTooltip}
             className="flex shrink-0 items-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium text-zinc-400 transition hover:bg-white/[0.06] hover:text-rose-300"
           >
             <LogOut className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">Çıkış</span>
+            <span className="hidden xl:inline">{msg.leftSidebar.logout}</span>
           </button>
         </div>
       </div>
@@ -199,7 +200,7 @@ export function LeftSidebar({
             <div className="flex items-center gap-1.5">
               <BookOpen className="h-3.5 w-3.5 text-zinc-400" />
               <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Drive Defterleri
+                {msg.leftSidebar.driveNotebooks}
               </h2>
               <span className="rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
                 {notebooks.length}
@@ -209,7 +210,7 @@ export function LeftSidebar({
               type="button"
               onClick={onRefreshNotebooks}
               disabled={notebooksLoading}
-              title="Drive defterlerini yenile"
+              title={msg.leftSidebar.refreshNotebooksTooltip}
               className="rounded p-1 text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-50"
             >
               <RefreshCw
@@ -225,7 +226,7 @@ export function LeftSidebar({
                 type="text"
                 value={notebookQuery}
                 onChange={(e) => setNotebookQuery(e.target.value)}
-                placeholder=".ipynb ara..."
+                placeholder={msg.leftSidebar.searchNotebooksPlaceholder}
                 className="w-full rounded-md border border-white/10 bg-white/[0.03] py-1.5 pl-8 pr-2.5 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-white/25 focus:outline-none"
               />
             </div>
@@ -242,13 +243,13 @@ export function LeftSidebar({
             {notebooksLoading && notebooks.length === 0 ? (
               <div className="flex items-center justify-center gap-2 py-6 text-xs text-zinc-500">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>Defterler yükleniyor...</span>
+                <span>{msg.leftSidebar.loadingNotebooks}</span>
               </div>
             ) : filteredNotebooks.length === 0 ? (
               <div className="px-2 py-5 text-center text-xs text-zinc-500">
                 {notebooks.length === 0
-                  ? "Google Drive üzerinde .ipynb defteri bulunamadı."
-                  : "Aramayla eşleşen defter yok."}
+                  ? msg.leftSidebar.noNotebooksFound
+                  : msg.leftSidebar.noMatchingNotebooks}
               </div>
             ) : (
               <ul className="space-y-0.5">
@@ -298,7 +299,7 @@ export function LeftSidebar({
             <div className="flex items-center gap-1.5">
               <Cpu className="h-3.5 w-3.5 text-zinc-400" />
               <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Model Kataloğu
+                {msg.leftSidebar.modelCatalog}
               </h2>
             </div>
             <div className="flex items-center gap-1.5">
@@ -314,7 +315,7 @@ export function LeftSidebar({
                 type="button"
                 onClick={onRefreshModels}
                 disabled={modelsLoading}
-                title="Uyumlu modelleri yenile"
+                title={msg.leftSidebar.refreshModelsTooltip}
                 className="rounded p-1 text-zinc-400 transition hover:bg-white/[0.06] hover:text-zinc-100 disabled:opacity-50"
               >
                 <RefreshCw
@@ -328,18 +329,18 @@ export function LeftSidebar({
           <div className="shrink-0 px-3 pb-2">
             <div
               role="tablist"
-              aria-label="Model kategori filtreleri"
+              aria-label={msg.leftSidebar.categoryFilterAriaLabel}
               className="grid grid-cols-4 gap-0.5 rounded-md bg-white/[0.03] p-0.5"
             >
-              {MODEL_CATEGORY_TABS.map((tab) => {
-                const active = modelCategory === tab.id;
+              {MODEL_CATEGORY_IDS.map((tabId) => {
+                const active = modelCategory === tabId;
                 return (
                   <button
-                    key={tab.id}
+                    key={tabId}
                     type="button"
                     role="tab"
                     aria-selected={active}
-                    onClick={() => setModelCategory(tab.id)}
+                    onClick={() => setModelCategory(tabId)}
                     className={cn(
                       "truncate rounded px-1.5 py-1 text-[10px] font-medium transition",
                       active
@@ -347,7 +348,7 @@ export function LeftSidebar({
                         : "text-zinc-400 hover:text-zinc-200"
                     )}
                   >
-                    {tab.label}
+                    {msg.leftSidebar.categories[tabId]}
                   </button>
                 );
               })}
@@ -357,7 +358,7 @@ export function LeftSidebar({
           {rememberedStorageTarget && (
             <div className="mx-3 mb-2 flex items-center justify-between rounded-md bg-white/[0.03] px-2.5 py-1 text-[10px] text-zinc-400">
               <span>
-                Depolama:{" "}
+                {msg.leftSidebar.storageLabel}{" "}
                 <strong className="font-semibold text-zinc-200">
                   {rememberedStorageTarget === "nvme_and_gdrive"
                     ? "NVMe + Drive"
@@ -369,7 +370,7 @@ export function LeftSidebar({
                 onClick={() => setRememberedStorageTarget(null)}
                 className="font-medium text-zinc-300 underline-offset-2 hover:text-zinc-100 hover:underline"
               >
-                değiştir
+                {msg.leftSidebar.changeStorage}
               </button>
             </div>
           )}
@@ -392,15 +393,15 @@ export function LeftSidebar({
             {modelsLoading && !modelsCatalog ? (
               <div className="flex items-center justify-center gap-2 py-6 text-xs text-zinc-500">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>Katalog hesaplanıyor...</span>
+                <span>{msg.leftSidebar.calculatingCatalog}</span>
               </div>
             ) : !modelsCatalog || modelsCatalog.models.length === 0 ? (
               <div className="py-5 text-center text-xs text-zinc-500">
-                Model kataloğu henüz alınmadı.
+                {msg.leftSidebar.catalogNotLoaded}
               </div>
             ) : filteredModels.length === 0 ? (
               <div className="py-5 text-center text-xs text-zinc-500">
-                Seçili kategoride model bulunamadı.
+                {msg.leftSidebar.noModelsInCategory}
               </div>
             ) : (
               filteredModels.map((model) => {
@@ -455,34 +456,34 @@ export function LeftSidebar({
                           <div className="mt-1 flex flex-wrap items-center gap-1">
                             {isUncensored && (
                               <span
-                                title="Sansürsüz (Abliterated / Uncensored)"
+                                title={msg.leftSidebar.tagUncensoredTooltip}
                                 className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] font-medium text-zinc-300"
                               >
-                                Sansürsüz
+                                {msg.leftSidebar.tagUncensored}
                               </span>
                             )}
                             {isCybersec && (
                               <span
-                                title="Siber Güvenlik & Analiz Odaklı"
+                                title={msg.leftSidebar.tagCybersecTooltip}
                                 className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] font-medium text-zinc-300"
                               >
-                                Siber
+                                {msg.leftSidebar.tagCybersec}
                               </span>
                             )}
                             {isSystems && (
                               <span
-                                title="Sistem Programlama / C++ / DLL / Reverse Engineering"
+                                title={msg.leftSidebar.tagSystemsTooltip}
                                 className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] font-medium text-zinc-300"
                               >
-                                Sistem/DLL
+                                {msg.leftSidebar.tagSystems}
                               </span>
                             )}
                             {model.supports_thinking && (
                               <span
-                                title="Thinking Mode (<think>) destekli"
+                                title={msg.leftSidebar.tagThinkTooltip}
                                 className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] font-medium text-zinc-300"
                               >
-                                Think
+                                {msg.leftSidebar.tagThink}
                               </span>
                             )}
                           </div>
@@ -513,7 +514,9 @@ export function LeftSidebar({
                         <Lock className="mt-0.5 h-3 w-3 shrink-0 text-zinc-500" />
                         <span>
                           {model.locked_reason ??
-                            `Yetersiz VRAM (${model.required_vram_gb.toFixed(1)} GB gerekli)`}
+                            msg.leftSidebar.insufficientVram(
+                              model.required_vram_gb.toFixed(1)
+                            )}
                         </span>
                       </div>
                     ) : (
@@ -521,11 +524,12 @@ export function LeftSidebar({
                         {isDeployed ? (
                           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400">
                             <CheckCircle2 className="h-3.5 w-3.5" />
-                            llama-server Aktif
+                            {msg.leftSidebar.llamaServerActive}
                           </span>
                         ) : (
                           <span className="font-mono text-[10px] text-zinc-500">
-                            Ağırlık {model.model_weight_gb.toFixed(1)}G + KV{" "}
+                            {msg.leftSidebar.weightLabel}{" "}
+                            {model.model_weight_gb.toFixed(1)}G + KV{" "}
                             {model.kv_cache_q8_0_gb.toFixed(1)}G
                           </span>
                         )}
@@ -548,7 +552,7 @@ export function LeftSidebar({
                           disabled={!isRuntimeRunning || deployingModelId !== null}
                           title={
                             !isRuntimeRunning
-                              ? "Model başlatmak için önce GPU oturumu başlatın"
+                              ? msg.leftSidebar.startGpuFirstTooltip
                               : undefined
                           }
                           className={cn(
@@ -563,14 +567,18 @@ export function LeftSidebar({
                               <Loader2 className="h-3 w-3 animate-spin" />
                               <span>
                                 {deployingStorageTarget === "nvme_and_gdrive"
-                                  ? "İndiriliyor / Drive..."
-                                  : "İndiriliyor..."}
+                                  ? msg.leftSidebar.downloadingDrive
+                                  : msg.leftSidebar.downloading}
                               </span>
                             </>
                           ) : (
                             <>
                               <Download className="h-3 w-3" />
-                              <span>{isDeployed ? "Yeniden Başlat" : "İndir & Başlat"}</span>
+                              <span>
+                                {isDeployed
+                                  ? msg.leftSidebar.restart
+                                  : msg.leftSidebar.downloadAndStart}
+                              </span>
                             </>
                           )}
                         </button>
