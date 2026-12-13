@@ -43,13 +43,13 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: ".git\*,.git,.venv\*,.venv,node_modules\*,node_modules,.next\*,.next,.logs\*,.logs,__pycache__\*,__pycache__,.pytest_cache\*,.pytest_cache,.ruff_cache\*,.ruff_cache,dist\*,dist,target\*,target,installer\dist\*,*.env,*.lnk"
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\launch-app.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\apps\desktop\src-tauri\icons\icon.ico"; Comment: "ColabForge - GPU AI Coding IDE"
+Name: "{group}\{#MyAppName}"; Filename: "{sys}\wscript.exe"; Parameters: "//B //NoLogo ""{app}\ColabForge.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\apps\desktop\src-tauri\icons\icon.ico"; Comment: "ColabForge - GPU AI Coding IDE"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\launch-app.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\apps\desktop\src-tauri\icons\icon.ico"; Comment: "ColabForge - GPU AI Coding IDE"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{sys}\wscript.exe"; Parameters: "//B //NoLogo ""{app}\ColabForge.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\apps\desktop\src-tauri\icons\icon.ico"; Comment: "ColabForge - GPU AI Coding IDE"; Tasks: desktopicon
 
 [Run]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install-desktop-app.ps1"" -ProjectOnly"; WorkingDir: "{app}"; StatusMsg: "Preparing ColabForge runtime and optimized UI bundle (first install takes 1-3 minutes)..."; Flags: waituntilterminated
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\launch-app.ps1"""; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{sys}\wscript.exe"; Parameters: "//B //NoLogo ""{app}\ColabForge.vbs"""; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\backend\.venv"

@@ -20,7 +20,9 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BootstrapScript = Join-Path $RootDir "scripts\bootstrap-runtime.ps1"
 $LaunchScript = Join-Path $RootDir "launch-app.ps1"
+$LaunchVbs = Join-Path $RootDir "ColabForge.vbs"
 $IconPath = Join-Path $RootDir "apps\desktop\src-tauri\icons\icon.ico"
+$WScriptExe = Join-Path $env:WINDIR "System32\wscript.exe"
 $PowerShellExe = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
 
 if (-not (Test-Path -LiteralPath $LaunchScript -PathType Leaf)) {
@@ -52,8 +54,13 @@ function New-ColabForgeShortcut([string]$ShortcutPath) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
     $shortcut = $WshShell.CreateShortcut($ShortcutPath)
-    $shortcut.TargetPath = $PowerShellExe
-    $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$LaunchScript`""
+    if ((Test-Path -LiteralPath $WScriptExe -PathType Leaf) -and (Test-Path -LiteralPath $LaunchVbs -PathType Leaf)) {
+        $shortcut.TargetPath = $WScriptExe
+        $shortcut.Arguments = "//B //NoLogo `"$LaunchVbs`""
+    } else {
+        $shortcut.TargetPath = $PowerShellExe
+        $shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$LaunchScript`""
+    }
     $shortcut.WorkingDirectory = $RootDir
     $shortcut.IconLocation = "$IconPath,0"
     $shortcut.Description = "ColabForge - GPU AI Coding IDE"
