@@ -1,6 +1,9 @@
 import {
   API_ROUTES,
+  type ColabSubscriptionResponse,
   type CompatibleModelsResponse,
+  type ExternalRuntimeInfo,
+  type ExternalRuntimesResponse,
   type HeartbeatRequest,
   type HeartbeatResponse,
   type HeartbeatSource,
@@ -93,37 +96,80 @@ export function getWsAgentUrl(): string {
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
+  readonly code?: string;
+  readonly externalRuntimes?: ExternalRuntimeInfo[];
 
-  constructor(status: number, detail: string) {
+  constructor(
+    status: number,
+    detail: string,
+    options?: {
+      code?: string;
+      externalRuntimes?: ExternalRuntimeInfo[];
+    }
+  ) {
     super(detail);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.code = options?.code;
+    this.externalRuntimes = options?.externalRuntimes;
   }
 }
 
-async function parseErrorDetail(response: Response): Promise<string> {
+interface ParsedErrorDetail {
+  detail: string;
+  code?: string;
+  externalRuntimes?: ExternalRuntimeInfo[];
+}
+
+async function parseErrorDetail(response: Response): Promise<ParsedErrorDetail> {
+  const fallback = response.statusText || `HTTP ${response.status}`;
   try {
     const data = (await response.json()) as {
       detail?: unknown;
       message?: unknown;
     };
     if (typeof data.detail === "string" && data.detail.trim().length > 0) {
-      return data.detail;
+      return { detail: data.detail };
+    }
+    if (
+      data.detail !== null &&
+      typeof data.detail === "object" &&
+      !Array.isArray(data.detail)
+    ) {
+      const obj = data.detail as Record<string, unknown>;
+      const code =
+        typeof obj.code === "string" && obj.code.trim().length > 0
+          ? obj.code
+          : undefined;
+      const msg =
+        typeof obj.message === "string" && obj.message.trim().length > 0
+          ? obj.message
+          : typeof data.message === "string" && data.message.trim().length > 0
+            ? data.message
+            : fallback;
+      const externalRuntimes = Array.isArray(obj.external_runtimes)
+        ? (obj.external_runtimes as ExternalRuntimeInfo[])
+        : undefined;
+      return {
+        detail: msg,
+        code,
+        externalRuntimes,
+      };
     }
     if (typeof data.message === "string" && data.message.trim().length > 0) {
-      return data.message;
+      return { detail: data.message };
     }
     if (Array.isArray(data.detail)) {
       const first = data.detail[0] as { msg?: string } | undefined;
       if (first?.msg) {
-        return first.msg;
+        return { detail: first.msg };
       }
     }
   } catch {
     // Non-JSON error body
   }
-  return response.statusText || `HTTP ${response.status}`;
+  return { detail: fallback };
 }
 
 let refreshInFlightPromise: Promise<TokenRefreshResponse> | null = null;
@@ -221,7 +267,7 @@ async function apiFetch<T>(
     !hasRetriedAfterRefresh &&
     !NO_REFRESH_AUTH_PATHS.has(pathname)
   ) {
-    const originalDetail = await parseErrorDetail(response);
+    const originalParsed = await parseErrorDetail(response);
     try {
       const refreshed = await ensureTokenRefreshed();
       if (refreshed.ok) {
@@ -230,12 +276,18 @@ async function apiFetch<T>(
     } catch {
       // Refresh failed; propagate original 401 so caller redirects to /login
     }
-    throw new ApiError(401, originalDetail);
+    throw new ApiError(401, originalParsed.detail, {
+      code: originalParsed.code,
+      externalRuntimes: originalParsed.externalRuntimes,
+    });
   }
 
   if (!response.ok) {
-    const detail = await parseErrorDetail(response);
-    throw new ApiError(response.status, detail);
+    const parsed = await parseErrorDetail(response);
+    throw new ApiError(response.status, parsed.detail, {
+      code: parsed.code,
+      externalRuntimes: parsed.externalRuntimes,
+    });
   }
 
   return (await response.json()) as T;
@@ -264,8 +316,11 @@ export async function startGoogleLogin(): Promise<string> {
   }
 
   if (!response.ok) {
-    const detail = await parseErrorDetail(response);
-    throw new ApiError(response.status, detail);
+    const parsed = await parseErrorDetail(response);
+    throw new ApiError(response.status, parsed.detail, {
+      code: parsed.code,
+      externalRuntimes: parsed.externalRuntimes,
+    });
   }
 
   const contentType = response.headers.get("content-type") ?? "";
@@ -309,6 +364,18 @@ export async function fetchNotebookContent(
 
 export async function fetchRuntimeSpecs(): Promise<RuntimeSpecsResponse> {
   return apiFetch<RuntimeSpecsResponse>(API_ROUTES.RUNTIME_SPECS, {
+    method: "GET",
+  });
+}
+
+export async function fetchSubscription(): Promise<ColabSubscriptionResponse> {
+  return apiFetch<ColabSubscriptionResponse>(API_ROUTES.RUNTIME_SUBSCRIPTION, {
+    method: "GET",
+  });
+}
+
+export async function fetchExternalRuntimes(): Promise<ExternalRuntimesResponse> {
+  return apiFetch<ExternalRuntimesResponse>(API_ROUTES.RUNTIME_EXTERNAL, {
     method: "GET",
   });
 }

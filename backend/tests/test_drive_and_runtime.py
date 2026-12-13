@@ -16,7 +16,9 @@ from app.services.colab_bridge import (
     parse_meminfo_total_gb,
     parse_nvidia_smi_output,
     parse_runtime_specs_response,
+    parse_subscription_response,
     validate_accelerator,
+    validate_runtime_name,
 )
 from app.services.drive_service import DriveService
 from app.services.session_store import SessionStore, get_session_store
@@ -611,8 +613,11 @@ def test_runtime_specs_endpoint_and_explicit_gpu_shape_selection() -> None:
     )
 
     created_specs: list[dict[str, object]] = []
+    deleted_names: list[str] = []
+    active_t4_present = True
 
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active_t4_present
         if str(request.url) == "http://127.0.0.1:8080/health":
             return httpx.Response(200, json={"status": "ok"})
         if str(request.url) == "https://colaboratory.googleapis.com/mcp":
@@ -665,25 +670,35 @@ def test_runtime_specs_endpoint_and_explicit_gpu_shape_selection() -> None:
                     },
                 )
             if tool == "list_runtimes":
-                # An active T4 exists, but user explicitly requests A100 + SHAPE_HIGHMEM
+                runtimes = (
+                    [
+                        {
+                            "name": "runtimes/active-t4",
+                            "runtimeSpec": {
+                                "variant": "VARIANT_GPU",
+                                "accelerator": "T4",
+                                "shape": "SHAPE_STANDARD",
+                            },
+                        }
+                    ]
+                    if active_t4_present
+                    else []
+                )
                 return httpx.Response(
                     200,
                     json={
                         "jsonrpc": "2.0",
                         "id": body["id"],
-                        "result": {
-                            "runtimes": [
-                                {
-                                    "name": "runtimes/active-t4",
-                                    "runtimeSpec": {
-                                        "variant": "VARIANT_GPU",
-                                        "accelerator": "T4",
-                                        "shape": "SHAPE_STANDARD",
-                                    },
-                                }
-                            ]
-                        },
+                        "result": {"runtimes": runtimes},
                     },
+                )
+            if tool == "delete_runtime":
+                deleted_names.append(str(args["name"]))
+                if args["name"] == "runtimes/active-t4":
+                    active_t4_present = False
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": body["id"], "result": {}},
                 )
             if tool == "create_runtime":
                 spec = args["runtime"]["runtimeSpec"]
@@ -763,12 +778,26 @@ def test_runtime_specs_endpoint_and_explicit_gpu_shape_selection() -> None:
     bad_acc = client.post("/runtime/start", json={"accelerator": "BAD$ACC"})
     assert bad_acc.status_code == 400
 
-    # Explicit A100 + High-RAM ignores mismatched active T4 and provisions A100 High-RAM
-    start_resp = client.post(
+    # Active external T4 blocks start until user confirms terminate_external_runtimes=True
+    guard_resp = client.post(
         "/runtime/start",
         json={"accelerator": "A100", "shape": "SHAPE_HIGHMEM"},
     )
+    assert guard_resp.status_code == 409
+    assert guard_resp.json()["detail"]["code"] == "EXTERNAL_RUNTIMES_ACTIVE"
+    assert deleted_names == []
+
+    # Confirmed termination closes external T4 and provisions A100 High-RAM
+    start_resp = client.post(
+        "/runtime/start",
+        json={
+            "accelerator": "A100",
+            "shape": "SHAPE_HIGHMEM",
+            "terminate_external_runtimes": True,
+        },
+    )
     assert start_resp.status_code == 200
+    assert deleted_names == ["runtimes/active-t4"]
     assert start_resp.json()["gpu"]["name"] == "NVIDIA A100-SXM4-40GB"
     assert start_resp.json()["gpu"]["vram_tier"] == "40GB_CLASS"
     assert created_specs == [
@@ -795,7 +824,8 @@ def test_colab_precondition_fallback_409_deadline_and_resource_exhausted(monkeyp
     )
     ws_manager = WebSocketManager()
 
-    # 1) Requested L4 hits Precondition check failed -> falls back to T4 + reads /proc/meminfo
+    # 1) Explicit L4 hitting Precondition check failed must NOT fall back to T4 (HTTP 409),
+    #    whereas automatic selection (accelerator=None, variant=None) falls back to T4 + reads /proc/meminfo
     tried_on_fallback: list[str] = []
 
     def fallback_handler(request: httpx.Request) -> httpx.Response:
@@ -862,19 +892,26 @@ def test_colab_precondition_fallback_409_deadline_and_resource_exhausted(monkeyp
     client = TestClient(app)
     client.cookies.set("colab_agent_sid", session.session_id)
 
-    fb_resp = client.post("/runtime/start", json={"accelerator": "L4", "shape": "SHAPE_STANDARD"})
+    strict_resp = client.post("/runtime/start", json={"accelerator": "L4", "shape": "SHAPE_STANDARD"})
+    assert strict_resp.status_code == 409
+    assert tried_on_fallback == ["L4"]
+    strict_detail = strict_resp.json()["detail"]
+    assert "NVIDIA L4" in strict_detail
+    assert "otomatik olarak başka bir GPU'ya (ör. T4) geçilmedi" in strict_detail
+
+    tried_on_fallback.clear()
+    fb_resp = client.post("/runtime/start", json={})
     assert fb_resp.status_code == 200
     assert tried_on_fallback == ["L4", "T4"]
     fb_body = fb_resp.json()
     assert fb_body["gpu"]["name"] == "Tesla T4"
     assert fb_body["system_ram_total_gb"] == parse_meminfo_total_gb("MemTotal:       13312000 kB")
-    assert "otomatik olarak NVIDIA T4" in fb_body["message"]
 
     stop_resp = client.post("/runtime/stop")
     assert stop_resp.status_code == 200
     assert client.get("/runtime/status").json()["system_ram_total_gb"] is None
 
-    # 2) All eligible specs fail FAILED_PRECONDITION -> HTTP 409 Turkish guidance, NO local colab CLI noise
+    # 2) All eligible specs fail FAILED_PRECONDITION under automatic selection -> HTTP 409 Turkish guidance, NO local colab CLI noise
     def all_fail_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         tool = body["params"]["name"]
@@ -907,7 +944,7 @@ def test_colab_precondition_fallback_409_deadline_and_resource_exhausted(monkeyp
         sleep_fn=no_sleep,
     )
     app.dependency_overrides[get_colab_bridge] = lambda: bridge_fail
-    fail_resp = client.post("/runtime/start", json={"accelerator": "L4", "shape": "SHAPE_STANDARD"})
+    fail_resp = client.post("/runtime/start", json={})
     assert fail_resp.status_code == 409
     detail = fail_resp.json()["detail"]
     assert "Google Colab şu an hesabına GPU atayamadı" in detail
@@ -1367,3 +1404,476 @@ def test_start_and_stop_runtime_do_not_wedge_state_on_oauth_refresh_failure(monk
     assert stop_502.status_code == 200
     assert session.runtime_state == "disconnected"
     assert session.runtime_session_id is None
+
+
+def test_runtime_subscription_endpoint_and_parser() -> None:
+    # 1) Direct parser tests (never fabricates balance or tier)
+    free = parse_subscription_response({"subscriptionTier": "SUBSCRIPTION_TIER_FREE"})
+    assert free.tier == "FREE"
+    assert free.label == "Free"
+    assert free.raw_tier == "SUBSCRIPTION_TIER_FREE"
+    assert free.paid_compute_units_balance is None
+
+    pro = parse_subscription_response(
+        {"subscriptionTier": "SUBSCRIPTION_TIER_PRO", "paidComputeUnitsBalance": 0}
+    )
+    assert pro.tier == "PRO"
+    assert pro.label == "Pro"
+    assert pro.paid_compute_units_balance == 0.0
+
+    pro_plus = parse_subscription_response(
+        {"subscription_tier": "SUBSCRIPTION_TIER_PRO_PLUS", "paid_compute_units_balance": 482.5}
+    )
+    assert pro_plus.tier == "PRO_PLUS"
+    assert pro_plus.label == "Pro+"
+    assert pro_plus.paid_compute_units_balance == 482.5
+
+    weird = parse_subscription_response(
+        {"subscriptionTier": "SUBSCRIPTION_TIER_ENTERPRISE", "paidComputeUnitsBalance": -5.0}
+    )
+    assert weird.tier == "UNKNOWN"
+    assert weird.label == "Bilinmiyor"
+    assert weird.raw_tier == "SUBSCRIPTION_TIER_ENTERPRISE"
+    assert weird.paid_compute_units_balance is None
+
+    nan_bal = parse_subscription_response({"paidComputeUnitsBalance": float("nan")})
+    assert nan_bal.tier == "UNKNOWN"
+    assert nan_bal.paid_compute_units_balance is None
+
+    # 2) GET /runtime/subscription endpoint (Free, Pro, Pro+, and graceful degradation on non-auth MCP error)
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+    )
+    store = SessionStore()
+    session = store.create_session(
+        user=UserProfile(id="u-sub", email="sub@example.com", name="Sub User"),
+        access_token="ya29.sub-token",
+    )
+
+    current_response_mode = {"mode": "PRO_PLUS"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) != "https://colaboratory.googleapis.com/mcp":
+            return httpx.Response(404)
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["params"]["name"] == "get_subscription"
+        assert body["params"]["arguments"] == {}
+        mode = current_response_mode["mode"]
+        if mode == "FREE":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"subscriptionTier": "SUBSCRIPTION_TIER_FREE"}},
+            )
+        if mode == "PRO":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"subscriptionTier": "SUBSCRIPTION_TIER_PRO", "paidComputeUnitsBalance": 95.25},
+                },
+            )
+        if mode == "PRO_PLUS":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"subscriptionTier": "SUBSCRIPTION_TIER_PRO_PLUS", "paidComputeUnitsBalance": 500.0},
+                },
+            )
+        return httpx.Response(500, text="Temporary Colab subscription backend failure")
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    for mode, exp_tier, exp_label, exp_bal in (
+        ("FREE", "FREE", "Free", None),
+        ("PRO", "PRO", "Pro", 95.25),
+        ("PRO_PLUS", "PRO_PLUS", "Pro+", 500.0),
+        ("ERROR", "UNKNOWN", "Bilinmiyor", None),
+    ):
+        current_response_mode["mode"] = mode
+        resp = client.get("/runtime/subscription")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["tier"] == exp_tier
+        assert data["label"] == exp_label
+        assert data["paid_compute_units_balance"] == exp_bal
+
+
+def test_variant_cpu_runtime_start_and_strict_validation() -> None:
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        llama_server_base_url="http://127.0.0.1:19996",
+    )
+    store = SessionStore()
+    ws_manager = WebSocketManager()
+    session = store.create_session(
+        user=UserProfile(id="u-cpu", email="cpu@example.com", name="CPU User"),
+        access_token="ya29.cpu-token",
+    )
+
+    created_specs: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://127.0.0.1:19996/health":
+            raise httpx.ConnectError("no local llama")
+        if str(request.url) != "https://colaboratory.googleapis.com/mcp":
+            return httpx.Response(404)
+        body = json.loads(request.content.decode("utf-8"))
+        tool = body["params"]["name"]
+        args = body["params"].get("arguments", {})
+
+        if tool == "list_runtimes":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"runtimes": []}})
+        if tool == "create_runtime":
+            spec = args["runtime"]["runtimeSpec"]
+            created_specs.append(spec)
+            assert spec == {"variant": "VARIANT_CPU", "shape": "SHAPE_STANDARD"}
+            assert "accelerator" not in spec
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"name": "runtimes/cpu-rt-1", "runtimeSpec": spec}},
+            )
+        if tool == "create_session":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"name": "runtimes/cpu-rt-1/sessions/s-cpu"}},
+            )
+        if tool == "execute_code":
+            code = args.get("code", "")
+            if "nvidia-smi" in code:
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "", "stderr": "nvidia-smi: not found", "exit_code": 127}},
+                )
+            if "/proc/meminfo" in code:
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "MemTotal:       13312000 kB\n"}},
+                )
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "ok"}})
+        return httpx.Response(404)
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    app.dependency_overrides[get_ws_manager] = lambda: ws_manager
+
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    # Contradictory VARIANT_CPU + GPU accelerator rejected with 400
+    bad_cpu = client.post("/runtime/start", json={"variant": "VARIANT_CPU", "accelerator": "L4"})
+    assert bad_cpu.status_code == 400
+
+    # VARIANT_CPU succeeds with gpu=None and measured system_ram_total_gb
+    with client.websocket_connect("/ws/agent") as ws:
+        cpu_resp = client.post(
+            "/runtime/start",
+            json={"variant": "VARIANT_CPU", "shape": "SHAPE_STANDARD"},
+        )
+        assert cpu_resp.status_code == 200
+        body = cpu_resp.json()
+        assert body["state"] == "running"
+        assert body["gpu"] is None
+        assert body["system_ram_total_gb"] == parse_meminfo_total_gb("MemTotal:       13312000 kB")
+        assert "Connected to Colab CPU runtime" in body["message"]
+        assert created_specs == [{"variant": "VARIANT_CPU", "shape": "SHAPE_STANDARD"}]
+
+        ws_ev = ws.receive_json()
+        assert ws_ev["type"] == "runtime_metrics"
+        assert ws_ev["gpu_name"] is None
+        assert ws_ev["vram_total_gb"] == 0.0
+
+        hb = client.post("/runtime/heartbeat", json={"source": "user"})
+        assert hb.status_code == 200
+
+
+def test_external_runtimes_detection_and_confirmation_guard() -> None:
+    import pytest as _pytest
+
+    assert validate_runtime_name("runtimes/rt_abc-123.xyz") == "runtimes/rt_abc-123.xyz"
+    for bad_name in ("../evil", "runtimes/bad/extra", "runtimes/..", "rt-missing-prefix", "runtimes/bad$char"):
+        with _pytest.raises(ValueError):
+            validate_runtime_name(bad_name)
+
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        llama_server_base_url="http://127.0.0.1:19995",
+    )
+    store = SessionStore()
+    ws_manager = WebSocketManager()
+    session = store.create_session(
+        user=UserProfile(id="u-ext", email="ext@example.com", name="Ext User"),
+        access_token="ya29.ext-token",
+    )
+    session.runtime_session_id = "runtimes/app-managed-t4/sessions/s0"
+    session.runtime_state = "running"
+
+    deleted_runtimes: list[str] = []
+    created_specs: list[dict[str, object]] = []
+    active_runtimes_state = [
+        {
+            "name": "runtimes/app-managed-t4",
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+        },
+        {
+            "name": "runtimes/browser-ext-l4",
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://127.0.0.1:19995/health":
+            raise httpx.ConnectError("no local llama")
+        if str(request.url) != "https://colaboratory.googleapis.com/mcp":
+            return httpx.Response(404)
+        body = json.loads(request.content.decode("utf-8"))
+        tool = body["params"]["name"]
+        args = body["params"].get("arguments", {})
+
+        if tool == "list_runtimes":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"runtimes": list(active_runtimes_state)}},
+            )
+        if tool == "delete_runtime":
+            rt_name = str(args["name"])
+            deleted_runtimes.append(rt_name)
+            active_runtimes_state[:] = [r for r in active_runtimes_state if r["name"] != rt_name]
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if tool == "create_runtime":
+            spec = args["runtime"]["runtimeSpec"]
+            created_specs.append(spec)
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"name": "runtimes/new-l4", "runtimeSpec": spec}},
+            )
+        if tool == "create_session":
+            assert args["parent"] == "runtimes/new-l4"
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"name": "runtimes/new-l4/sessions/s-new"}},
+            )
+        if tool == "execute_code":
+            code = args.get("code", "")
+            if "nvidia-smi" in code:
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "NVIDIA L4, 23034, 22450\n"}},
+                )
+            if "/proc/meminfo" in code:
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "MemTotal:       55574528 kB\n"}},
+                )
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "ok"}})
+        return httpx.Response(404)
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    app.dependency_overrides[get_ws_manager] = lambda: ws_manager
+
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    # 1) GET /runtime/external distinguishes managed vs external runtimes
+    ext_resp = client.get("/runtime/external")
+    assert ext_resp.status_code == 200
+    ext_body = ext_resp.json()
+    assert ext_body["external_count"] == 1
+    by_name = {item["name"]: item for item in ext_body["runtimes"]}
+    assert by_name["runtimes/app-managed-t4"]["managed_by_app"] is True
+    assert by_name["runtimes/app-managed-t4"]["label"] == "NVIDIA T4 · Standard"
+    assert by_name["runtimes/browser-ext-l4"]["managed_by_app"] is False
+    assert by_name["runtimes/browser-ext-l4"]["label"] == "NVIDIA L4 · Standard"
+
+    # 2) POST /runtime/start with terminate_external_runtimes=False -> 409 EXTERNAL_RUNTIMES_ACTIVE, NO delete_runtime
+    blocked = client.post("/runtime/start", json={"accelerator": "L4", "shape": "SHAPE_STANDARD"})
+    assert blocked.status_code == 409
+    detail = blocked.json()["detail"]
+    assert detail["code"] == "EXTERNAL_RUNTIMES_ACTIVE"
+    assert len(detail["external_runtimes"]) == 1
+    assert detail["external_runtimes"][0]["name"] == "runtimes/browser-ext-l4"
+    assert deleted_runtimes == []
+    assert session.runtime_state == "running"
+    assert session.runtime_session_id == "runtimes/app-managed-t4/sessions/s0"
+
+    # 3) POST /runtime/start with terminate_external_runtimes=True -> stops prior + deletes external + starts new L4
+    confirmed = client.post(
+        "/runtime/start",
+        json={"accelerator": "L4", "shape": "SHAPE_STANDARD", "terminate_external_runtimes": True},
+    )
+    assert confirmed.status_code == 200
+    assert "runtimes/app-managed-t4" in deleted_runtimes
+    assert "runtimes/browser-ext-l4" in deleted_runtimes
+    assert confirmed.json()["gpu"]["name"] == "NVIDIA L4"
+    assert session.runtime_session_id == "runtimes/new-l4/sessions/s-new"
+    assert created_specs == [{"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}]
+
+
+def test_start_runtime_failure_after_cleanup_reconciles_status_and_external_runtimes() -> None:
+    from app.schemas.runtime import GpuInfo
+
+    settings = Settings(
+        frontend_origin="http://localhost:3000",
+        allowed_origins="http://localhost:3000",
+        llama_server_base_url="http://127.0.0.1:19996",
+    )
+    store = SessionStore()
+    ws_manager = WebSocketManager()
+    session = store.create_session(
+        user=UserProfile(id="u-rec", email="rec@example.com", name="Reconcile User"),
+        access_token="ya29.rec-token",
+    )
+    session.runtime_session_id = "runtimes/app-managed-t4/sessions/s0"
+    session.runtime_state = "warning_25m"
+    session.warning_active = True
+    session.active_model_id = "qwen2.5-coder-7b-instruct-q4_k_m"
+    session.llama_server_healthy = True
+    session.gpu = GpuInfo(
+        name="Tesla T4",
+        vram_total_mb=15360,
+        vram_free_mb=14336,
+        vram_total_gb=15.0,
+        vram_free_gb=14.0,
+        vram_used_gb=1.0,
+        vram_tier="16GB_CLASS",
+    )
+
+    deleted_runtimes: list[str] = []
+    active_runtimes_state = [
+        {
+            "name": "runtimes/app-managed-t4",
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+        },
+        {
+            "name": "runtimes/browser-ext-l4",
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "http://127.0.0.1:19996/health":
+            raise httpx.ConnectError("no local llama")
+        if str(request.url) != "https://colaboratory.googleapis.com/mcp":
+            return httpx.Response(404)
+        body = json.loads(request.content.decode("utf-8"))
+        tool = body["params"]["name"]
+        args = body["params"].get("arguments", {})
+
+        if tool == "list_runtimes":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"runtimes": list(active_runtimes_state)}},
+            )
+        if tool == "delete_runtime":
+            rt_name = str(args["name"])
+            deleted_runtimes.append(rt_name)
+            active_runtimes_state[:] = [r for r in active_runtimes_state if r["name"] != rt_name]
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if tool == "create_runtime":
+            spec = args["runtime"]["runtimeSpec"]
+            if spec.get("accelerator") == "L4":
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "error": {"code": -32000, "message": "FAILED_PRECONDITION: L4 quota unavailable"},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"name": "runtimes/new-t4", "runtimeSpec": spec}},
+            )
+        if tool == "create_session":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"name": "runtimes/new-t4/sessions/s1"}},
+            )
+        if tool == "execute_code":
+            code = args.get("code", "")
+            if "nvidia-smi" in code:
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "Tesla T4, 15360, 14848\n"}},
+                )
+            if "/proc/meminfo" in code:
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "MemTotal:       13290460 kB\n"}},
+                )
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"stdout": "ok"}})
+        return httpx.Response(404)
+
+    bridge = ColabBridge(
+        settings=settings,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    app = create_app(settings=settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_session_store] = lambda: store
+    app.dependency_overrides[get_colab_bridge] = lambda: bridge
+    app.dependency_overrides[get_ws_manager] = lambda: ws_manager
+
+    client = TestClient(app)
+    client.cookies.set("colab_agent_sid", session.session_id)
+
+    # Confirmed start on L4 stops prior managed runtime + deletes external runtime, then fails with 409
+    failed = client.post(
+        "/runtime/start",
+        json={"accelerator": "L4", "shape": "SHAPE_STANDARD", "terminate_external_runtimes": True},
+    )
+    assert failed.status_code == 409
+    assert "runtimes/app-managed-t4" in deleted_runtimes
+    assert "runtimes/browser-ext-l4" in deleted_runtimes
+
+    # Immediate status & external reconciliation endpoints reflect the clean post-cleanup state
+    status_resp = client.get("/runtime/status")
+    assert status_resp.status_code == 200
+    status_body = status_resp.json()
+    assert status_body["state"] == "error"
+    assert status_body["session_id"] is None
+    assert status_body["gpu"] is None
+    assert status_body["active_model_id"] is None
+    assert status_body["llama_server_healthy"] is False
+    assert status_body["warning_active"] is False
+
+    ext_resp = client.get("/runtime/external")
+    assert ext_resp.status_code == 200
+    assert ext_resp.json() == {"runtimes": [], "external_count": 0}
+
+    # Switching selector to T4 and starting without terminate_external_runtimes succeeds immediately
+    retried = client.post(
+        "/runtime/start",
+        json={"accelerator": "T4", "shape": "SHAPE_STANDARD", "terminate_external_runtimes": False},
+    )
+    assert retried.status_code == 200
+    assert retried.json()["state"] == "running"
+    assert retried.json()["gpu"]["name"] == "Tesla T4"

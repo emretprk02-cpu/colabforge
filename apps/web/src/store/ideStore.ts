@@ -4,7 +4,9 @@ import type {
   AutonomyMode,
   CellExecutionResultEvent,
   CellExecutionStartEvent,
+  ColabSubscriptionResponse,
   CompatibleModelsResponse,
+  ExternalRuntimeInfo,
   IdleWarning25mEvent,
   NotebookContentResponse,
   NotebookSummary,
@@ -14,6 +16,7 @@ import type {
   RuntimeShape,
   RuntimeSpecOption,
   RuntimeStatusResponse,
+  RuntimeVariant,
   StorageTarget,
   ThinkingChunkEvent,
   ThinkingEndEvent,
@@ -111,8 +114,14 @@ interface IdeState {
   runtimeSyncedPerfMs: number | null;
   runtimeSpecs: RuntimeSpecOption[];
   runtimeSpecsLoading: boolean;
+  selectedVariant: RuntimeVariant | null;
   selectedAccelerator: string | null;
   selectedShape: RuntimeShape | null;
+  subscription: ColabSubscriptionResponse | null;
+  subscriptionLoading: boolean;
+  externalRuntimes: ExternalRuntimeInfo[];
+  externalRuntimesLoading: boolean;
+  pendingExternalRuntimes: ExternalRuntimeInfo[] | null;
   runtimeBusy: boolean;
   runtimeError: string | null;
   extendingTime: boolean;
@@ -165,12 +174,22 @@ interface IdeState {
   setActiveCellId: (cellId: string | null) => void;
 
   setRuntime: (runtime: RuntimeStatusResponse | null) => void;
-  setRuntimeSpecs: (specs: RuntimeSpecOption[]) => void;
+  setRuntimeSpecs: (
+    specs: RuntimeSpecOption[],
+    defaultAccelerator?: string | null,
+    defaultShape?: RuntimeShape | null
+  ) => void;
   setRuntimeSpecsLoading: (loading: boolean) => void;
   setSelectedGpuSpec: (
+    variant: RuntimeVariant | null,
     accelerator: string | null,
     shape: RuntimeShape | null
   ) => void;
+  setSubscription: (subscription: ColabSubscriptionResponse | null) => void;
+  setSubscriptionLoading: (loading: boolean) => void;
+  setExternalRuntimes: (runtimes: ExternalRuntimeInfo[]) => void;
+  setExternalRuntimesLoading: (loading: boolean) => void;
+  setPendingExternalRuntimes: (runtimes: ExternalRuntimeInfo[] | null) => void;
   setRuntimeBusy: (busy: boolean) => void;
   setRuntimeError: (error: string | null) => void;
   setExtendingTime: (extending: boolean) => void;
@@ -307,8 +326,14 @@ export const useIdeStore = create<IdeState>((set) => ({
   runtimeSyncedPerfMs: null,
   runtimeSpecs: [],
   runtimeSpecsLoading: false,
+  selectedVariant: null,
   selectedAccelerator: null,
   selectedShape: null,
+  subscription: null,
+  subscriptionLoading: false,
+  externalRuntimes: [],
+  externalRuntimesLoading: false,
+  pendingExternalRuntimes: null,
   runtimeBusy: false,
   runtimeError: null,
   extendingTime: false,
@@ -421,10 +446,69 @@ export const useIdeStore = create<IdeState>((set) => ({
         idleWarning: nextIdleWarning,
       };
     }),
-  setRuntimeSpecs: (runtimeSpecs) => set({ runtimeSpecs }),
+  setRuntimeSpecs: (
+    runtimeSpecs,
+    defaultAccelerator = null,
+    defaultShape = null
+  ) =>
+    set((state) => {
+      const currentValid =
+        state.selectedVariant !== null &&
+        state.selectedAccelerator !== null &&
+        state.selectedShape !== null &&
+        runtimeSpecs.some(
+          (spec) =>
+            spec.eligible &&
+            spec.variant === state.selectedVariant &&
+            spec.accelerator === state.selectedAccelerator &&
+            spec.shape === state.selectedShape
+        );
+
+      if (currentValid) {
+        return { runtimeSpecs };
+      }
+
+      const defaultMatch =
+        defaultAccelerator && defaultShape
+          ? runtimeSpecs.find(
+              (spec) =>
+                spec.eligible &&
+                spec.variant === "VARIANT_GPU" &&
+                spec.accelerator === defaultAccelerator &&
+                spec.shape === defaultShape
+            )
+          : undefined;
+      const firstEligibleGpu = runtimeSpecs.find(
+        (spec) => spec.eligible && spec.variant === "VARIANT_GPU"
+      );
+      const firstEligibleCpu = runtimeSpecs.find(
+        (spec) => spec.eligible && spec.variant === "VARIANT_CPU"
+      );
+      const firstEligibleAny = runtimeSpecs.find((spec) => spec.eligible);
+      const chosen =
+        defaultMatch ??
+        firstEligibleGpu ??
+        firstEligibleCpu ??
+        firstEligibleAny ??
+        null;
+
+      return {
+        runtimeSpecs,
+        selectedVariant: chosen ? chosen.variant : null,
+        selectedAccelerator: chosen ? chosen.accelerator : null,
+        selectedShape: chosen ? chosen.shape : null,
+      };
+    }),
   setRuntimeSpecsLoading: (runtimeSpecsLoading) => set({ runtimeSpecsLoading }),
-  setSelectedGpuSpec: (selectedAccelerator, selectedShape) =>
-    set({ selectedAccelerator, selectedShape }),
+  setSelectedGpuSpec: (selectedVariant, selectedAccelerator, selectedShape) =>
+    set({ selectedVariant, selectedAccelerator, selectedShape }),
+  setSubscription: (subscription) => set({ subscription }),
+  setSubscriptionLoading: (subscriptionLoading) => set({ subscriptionLoading }),
+  setExternalRuntimes: (externalRuntimes) => set({ externalRuntimes }),
+  setExternalRuntimesLoading: (externalRuntimesLoading) =>
+    set({ externalRuntimesLoading }),
+  setPendingExternalRuntimes: (pendingExternalRuntimes) =>
+    set({ pendingExternalRuntimes }),
   setRuntimeBusy: (runtimeBusy) => set({ runtimeBusy }),
   setRuntimeError: (runtimeError) => set({ runtimeError }),
   setExtendingTime: (extendingTime) => set({ extendingTime }),
@@ -1102,8 +1186,14 @@ export const useIdeStore = create<IdeState>((set) => ({
       runtimeSyncedPerfMs: null,
       runtimeSpecs: [],
       runtimeSpecsLoading: false,
+      selectedVariant: null,
       selectedAccelerator: null,
       selectedShape: null,
+      subscription: null,
+      subscriptionLoading: false,
+      externalRuntimes: [],
+      externalRuntimesLoading: false,
+      pendingExternalRuntimes: null,
       runtimeBusy: false,
       runtimeError: null,
       extendingTime: false,

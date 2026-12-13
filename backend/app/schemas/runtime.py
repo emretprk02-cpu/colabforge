@@ -32,6 +32,34 @@ RuntimeShape = Literal[
     "SHAPE_UNSPECIFIED",
 ]
 
+SubscriptionTier = Literal[
+    "FREE",
+    "PRO",
+    "PRO_PLUS",
+    "UNKNOWN",
+]
+
+
+class ColabSubscriptionResponse(BaseModel):
+    tier: SubscriptionTier = "UNKNOWN"
+    label: str = "Bilinmiyor"
+    raw_tier: Optional[str] = None
+    paid_compute_units_balance: Optional[float] = Field(default=None, ge=0.0)
+
+
+class ExternalRuntimeInfo(BaseModel):
+    name: str
+    variant: RuntimeVariant = "VARIANT_UNSPECIFIED"
+    accelerator: str = "NONE"
+    shape: RuntimeShape = "SHAPE_STANDARD"
+    label: str
+    managed_by_app: bool = False
+
+
+class ExternalRuntimesResponse(BaseModel):
+    runtimes: list[ExternalRuntimeInfo] = Field(default_factory=list)
+    external_count: int = Field(default=0, ge=0)
+
 
 class GpuInfo(BaseModel):
     name: str = Field(..., description="Hardware GPU model reported by nvidia-smi")
@@ -64,6 +92,8 @@ class RuntimeStartRequest(BaseModel):
     runtime_endpoint: Optional[str] = Field(default=None, description="Optional Colab MCP/runtime target")
     accelerator: Optional[str] = Field(default=None, description="Optional requested GPU accelerator (e.g., T4, L4, A100)")
     shape: Optional[RuntimeShape] = Field(default=None, description="Optional requested memory shape (SHAPE_STANDARD/SHAPE_HIGHMEM)")
+    variant: Optional[RuntimeVariant] = Field(default=None, description="Optional requested runtime variant (VARIANT_GPU/VARIANT_CPU)")
+    terminate_external_runtimes: bool = Field(default=False, description="Whether the user explicitly confirmed closing external open Colab runtimes via delete_runtime")
 
 
 class RuntimeStatusResponse(BaseModel):

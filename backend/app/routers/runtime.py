@@ -11,6 +11,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 
 from app.config import Settings, get_settings
 from app.schemas.runtime import (
+    ColabSubscriptionResponse,
+    ExternalRuntimesResponse,
     HeartbeatRequest,
     HeartbeatResponse,
     IdleSignalAck,
@@ -25,7 +27,10 @@ from app.services.colab_bridge import (
     ColabBridge,
     ColabBridgeError,
     ColabRuntimeUnavailableError,
+    _classify_mcp_error_reason,
     get_colab_bridge,
+    validate_accelerator,
+    validate_notebook_id,
 )
 from app.services.drive_service import ensure_valid_access_token
 from app.services.session_store import (
@@ -160,6 +165,78 @@ async def get_runtime_specs(
         ) from exc
 
 
+@router.get("/subscription", response_model=ColabSubscriptionResponse)
+async def get_runtime_subscription(
+    session: SessionData = Depends(require_authenticated_session),
+    settings: Settings = Depends(get_settings),
+    store: SessionStore = Depends(get_session_store),
+    bridge: ColabBridge = Depends(get_colab_bridge),
+) -> ColabSubscriptionResponse:
+    token = await ensure_valid_access_token(
+        session=session,
+        settings=settings,
+        store=store,
+    )
+    try:
+        return await bridge.get_subscription(
+            access_token=token,
+            runtime_endpoint=session.runtime_endpoint,
+        )
+    except ColabRuntimeUnavailableError as exc:
+        if exc.reason in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=exc.user_message,
+            ) from exc
+        logger.warning("Colab subscription lookup failed (non-auth): %s", exc)
+        return ColabSubscriptionResponse(tier="UNKNOWN", label="Bilinmiyor")
+    except (ColabBridgeError, ValueError) as exc:
+        if isinstance(exc, ColabBridgeError):
+            reason = _classify_mcp_error_reason(exc)
+            if reason in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+                err = bridge._build_unavailable_error(
+                    reason=reason,
+                    tried_specs=[],
+                    raw_error=str(exc),
+                )
+                raise HTTPException(
+                    status_code=err.status_code,
+                    detail=err.user_message,
+                ) from exc
+        logger.warning("Colab subscription lookup failed (non-auth): %s", exc)
+        return ColabSubscriptionResponse(tier="UNKNOWN", label="Bilinmiyor")
+
+
+@router.get("/external", response_model=ExternalRuntimesResponse)
+async def get_external_runtimes(
+    session: SessionData = Depends(require_authenticated_session),
+    settings: Settings = Depends(get_settings),
+    store: SessionStore = Depends(get_session_store),
+    bridge: ColabBridge = Depends(get_colab_bridge),
+) -> ExternalRuntimesResponse:
+    token = await ensure_valid_access_token(
+        session=session,
+        settings=settings,
+        store=store,
+    )
+    try:
+        return await bridge.list_active_runtimes(
+            access_token=token,
+            runtime_endpoint=session.runtime_endpoint,
+            current_runtime_session_id=session.runtime_session_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except ColabBridgeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+
 @router.post("/start", response_model=RuntimeStatusResponse)
 async def start_runtime(
     request: Request,
@@ -172,6 +249,20 @@ async def start_runtime(
 ) -> RuntimeStatusResponse:
     lock = _get_session_lifecycle_lock(store, session.session_id)
     async with lock:
+        try:
+            validate_notebook_id(payload.notebook_id)
+            validated_acc = validate_accelerator(payload.accelerator)
+            if payload.variant == "VARIANT_CPU" and validated_acc not in (None, "NONE"):
+                raise ValueError("Cannot specify a GPU accelerator when variant is VARIANT_CPU.")
+            effective_endpoint = payload.runtime_endpoint or session.runtime_endpoint
+            if payload.runtime_endpoint is not None or session.runtime_endpoint is not None:
+                bridge._validate_mcp_endpoint(effective_endpoint)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
         token = await ensure_valid_access_token(
             session=session,
             settings=settings,
@@ -180,10 +271,63 @@ async def start_runtime(
 
         prior_runtime_sid = session.runtime_session_id
         prior_endpoint = session.runtime_endpoint
+        prior_state = session.runtime_state
+
+        try:
+            listed = await bridge.list_active_runtimes(
+                access_token=token,
+                runtime_endpoint=effective_endpoint,
+                current_runtime_session_id=prior_runtime_sid,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        except ColabBridgeError as exc:
+            reason = _classify_mcp_error_reason(exc)
+            if reason in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+                err = bridge._build_unavailable_error(
+                    reason=reason,
+                    tried_specs=[],
+                    raw_error=str(exc),
+                )
+                raise HTTPException(
+                    status_code=err.status_code,
+                    detail=err.user_message,
+                ) from exc
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        external = [rt for rt in listed.runtimes if not rt.managed_by_app]
+        if external and not payload.terminate_external_runtimes:
+            if prior_runtime_sid:
+                session.runtime_state = (
+                    prior_state if prior_state in ("running", "warning_25m") else "running"
+                )
+            else:
+                session.runtime_state = "disconnected"
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "EXTERNAL_RUNTIMES_ACTIVE",
+                    "message": (
+                        "Başka bir tarayıcıda veya oturumda açık Colab sistemi algılandı. "
+                        "Devam ederseniz mevcut harici oturum delete_runtime ile kapatılacak."
+                    ),
+                    "external_runtimes": [rt.model_dump() for rt in external],
+                },
+            )
 
         session.runtime_state = "starting"
         session.notebook_id = payload.notebook_id
-        session.runtime_message = "Connecting to Google Colab GPU runtime..."
+        session.runtime_message = (
+            "Connecting to Google Colab CPU runtime..."
+            if payload.variant == "VARIANT_CPU"
+            else "Connecting to Google Colab GPU runtime..."
+        )
 
         try:
             if prior_runtime_sid:
@@ -206,6 +350,16 @@ async def start_runtime(
                 session.system_ram_total_gb = None
                 session.active_model_id = None
                 session.llama_server_healthy = False
+                session.warning_active = False
+
+            terminate_external = bool(external and payload.terminate_external_runtimes)
+            if terminate_external:
+                for ext_rt in external:
+                    await bridge.delete_runtime_by_name(
+                        access_token=token,
+                        runtime_name=ext_rt.name,
+                        runtime_endpoint=effective_endpoint,
+                    )
 
             result = await bridge.start_runtime(
                 access_token=token,
@@ -213,6 +367,8 @@ async def start_runtime(
                 runtime_endpoint=payload.runtime_endpoint,
                 accelerator=payload.accelerator,
                 shape=payload.shape,
+                variant=payload.variant,
+                reuse_existing=not terminate_external,
             )
         except ValueError as exc:
             session.runtime_state = "disconnected"
@@ -248,10 +404,16 @@ async def start_runtime(
         session.runtime_state = "running"
         session.warning_active = False
         session.last_activity_ts = now
-        base_msg = f"Connected to {result.gpu.name} ({result.gpu.vram_total_gb:.2f} GB VRAM"
-        if result.system_ram_total_gb is not None:
-            base_msg += f" · {result.system_ram_total_gb:.1f} GB RAM"
-        base_msg += ")"
+        if result.gpu is not None:
+            base_msg = f"Connected to {result.gpu.name} ({result.gpu.vram_total_gb:.2f} GB VRAM"
+            if result.system_ram_total_gb is not None:
+                base_msg += f" · {result.system_ram_total_gb:.1f} GB RAM"
+            base_msg += ")"
+        else:
+            if result.system_ram_total_gb is not None:
+                base_msg = f"Connected to Colab CPU runtime ({result.system_ram_total_gb:.1f} GB RAM)"
+            else:
+                base_msg = "Connected to Colab CPU runtime"
         session.runtime_message = (
             f"{result.fallback_notice} — {base_msg}" if result.fallback_notice else base_msg
         )
@@ -311,10 +473,10 @@ async def start_runtime(
 
         await ws_manager.broadcast_event(
             RuntimeMetricsEvent(
-                gpu_name=result.gpu.name,
-                vram_total_gb=result.gpu.vram_total_gb,
-                vram_used_gb=result.gpu.vram_used_gb,
-                vram_free_gb=result.gpu.vram_free_gb,
+                gpu_name=result.gpu.name if result.gpu is not None else None,
+                vram_total_gb=result.gpu.vram_total_gb if result.gpu is not None else 0.0,
+                vram_used_gb=result.gpu.vram_used_gb if result.gpu is not None else 0.0,
+                vram_free_gb=result.gpu.vram_free_gb if result.gpu is not None else 0.0,
                 idle_seconds=0,
                 remaining_seconds=settings.watchdog_shutdown_seconds,
             ),

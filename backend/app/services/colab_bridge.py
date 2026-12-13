@@ -5,6 +5,7 @@ import base64
 import ipaddress
 import json
 import logging
+import math
 import re
 import shutil
 import time
@@ -18,11 +19,15 @@ import httpx
 
 from app.config import Settings, get_settings
 from app.schemas.runtime import (
+    ColabSubscriptionResponse,
+    ExternalRuntimeInfo,
+    ExternalRuntimesResponse,
     GpuInfo,
     RuntimeShape,
     RuntimeSpecOption,
     RuntimeSpecsResponse,
     RuntimeVariant,
+    SubscriptionTier,
     VramTier,
 )
 from app.services.http_client import managed_http_client
@@ -36,6 +41,7 @@ ACTIVITY_TIMESTAMP_PATH = "/tmp/agent_last_activity.ts"
 TRUSTED_COLAB_MCP_HOST = "colaboratory.googleapis.com"
 _NOTEBOOK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$")
 _ACCELERATOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_RUNTIME_NAME_RE = re.compile(r"^runtimes/[A-Za-z0-9._-]+$")
 RUNTIME_SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "runtime_scripts"
 BOOTSTRAP_SCRIPT_NAMES: tuple[str, ...] = (
     "download_model.py",
@@ -340,6 +346,19 @@ def validate_accelerator(accelerator: Optional[str]) -> Optional[str]:
     return cleaned.upper()
 
 
+def validate_runtime_name(runtime_name: str) -> str:
+    """Validate Colab runtime resource name format (`runtimes/<id>`)."""
+    if not isinstance(runtime_name, str):
+        raise ValueError("Invalid Colab runtime resource name: expected string.")
+    cleaned = runtime_name.strip()
+    if not _RUNTIME_NAME_RE.match(cleaned) or cleaned in ("runtimes/.", "runtimes/.."):
+        raise ValueError(
+            f"Invalid Colab runtime resource name {runtime_name!r}. "
+            "Expected 'runtimes/<id>' matching ^runtimes/[A-Za-z0-9._-]+$."
+        )
+    return cleaned
+
+
 class ColabBridgeError(RuntimeError):
     """Raised when both official Colab API/MCP and local colab CLI execution fail."""
 
@@ -401,7 +420,7 @@ class ColabExecutionResult:
 @dataclass
 class ColabRuntimeStartResult:
     runtime_session_id: str
-    gpu: GpuInfo
+    gpu: Optional[GpuInfo]
     endpoint: str
     system_ram_total_gb: Optional[float] = None
     provisioned_accelerator: Optional[str] = None
@@ -701,6 +720,69 @@ def _select_gpu_runtime_spec(specs_payload: dict[str, Any]) -> dict[str, Any]:
     return dict(DEFAULT_GPU_RUNTIME_SPEC)
 
 
+_SUBSCRIPTION_TIER_MAP: dict[str, tuple[SubscriptionTier, str]] = {
+    "SUBSCRIPTION_TIER_FREE": ("FREE", "Free"),
+    "SUBSCRIPTION_TIER_PRO": ("PRO", "Pro"),
+    "SUBSCRIPTION_TIER_PRO_PLUS": ("PRO_PLUS", "Pro+"),
+}
+
+
+def parse_subscription_response(payload: dict[str, Any]) -> ColabSubscriptionResponse:
+    """Parse official Colab MCP `get_subscription` output without fabricating tier or compute units."""
+    if not isinstance(payload, dict):
+        return ColabSubscriptionResponse()
+
+    source = payload
+    nested = payload.get("subscription")
+    if isinstance(nested, dict):
+        if (
+            "subscriptionTier" not in payload
+            and "subscription_tier" not in payload
+            and "tier" not in payload
+        ):
+            source = nested
+
+    raw_tier_val = (
+        source.get("subscriptionTier")
+        or source.get("subscription_tier")
+        or source.get("tier")
+    )
+    raw_tier: Optional[str] = None
+    if isinstance(raw_tier_val, str) and raw_tier_val.strip():
+        raw_tier = raw_tier_val.strip()
+
+    tier: SubscriptionTier = "UNKNOWN"
+    label = "Bilinmiyor"
+    if raw_tier:
+        mapped = _SUBSCRIPTION_TIER_MAP.get(raw_tier.upper())
+        if mapped is not None:
+            tier, label = mapped
+
+    raw_balance = source.get("paidComputeUnitsBalance")
+    if raw_balance is None:
+        raw_balance = source.get("paid_compute_units_balance")
+    if raw_balance is None and isinstance(nested, dict) and source is not nested:
+        raw_balance = nested.get("paidComputeUnitsBalance")
+        if raw_balance is None:
+            raw_balance = nested.get("paid_compute_units_balance")
+
+    balance: Optional[float] = None
+    if raw_balance is not None and not isinstance(raw_balance, bool):
+        try:
+            parsed_balance = float(raw_balance)
+            if math.isfinite(parsed_balance) and parsed_balance >= 0.0:
+                balance = parsed_balance
+        except (TypeError, ValueError):
+            balance = None
+
+    return ColabSubscriptionResponse(
+        tier=tier,
+        label=label,
+        raw_tier=raw_tier,
+        paid_compute_units_balance=balance,
+    )
+
+
 def _format_execution_error(exec_error: Any) -> str:
     if not isinstance(exec_error, dict):
         return str(exec_error)
@@ -845,6 +927,109 @@ class ColabBridge:
         )
         return parse_runtime_specs_response(specs_payload)
 
+    async def get_subscription(
+        self,
+        *,
+        access_token: str,
+        runtime_endpoint: Optional[str] = None,
+    ) -> ColabSubscriptionResponse:
+        """Query Colab subscription tier and balance via official Colab MCP `get_subscription`."""
+        endpoint = self._validate_mcp_endpoint(runtime_endpoint)
+        payload = await self._call_mcp_tool(
+            tool_name="get_subscription",
+            arguments={},
+            access_token=access_token,
+            endpoint=endpoint,
+            timeout_seconds=30.0,
+        )
+        return parse_subscription_response(payload)
+
+    async def list_active_runtimes(
+        self,
+        *,
+        access_token: str,
+        runtime_endpoint: Optional[str] = None,
+        current_runtime_session_id: Optional[str] = None,
+    ) -> ExternalRuntimesResponse:
+        """List active Colab runtimes and identify which ones are external to the current session."""
+        endpoint = self._validate_mcp_endpoint(runtime_endpoint)
+        listed = await self._call_mcp_tool(
+            tool_name="list_runtimes",
+            arguments={},
+            access_token=access_token,
+            endpoint=endpoint,
+            timeout_seconds=30.0,
+        )
+        managed_runtime_name: Optional[str] = None
+        if current_runtime_session_id and isinstance(current_runtime_session_id, str):
+            candidate = current_runtime_session_id.strip().split("/sessions/")[0]
+            if candidate:
+                managed_runtime_name = (
+                    candidate if candidate.startswith("runtimes/") else f"runtimes/{candidate}"
+                )
+
+        runtimes: list[ExternalRuntimeInfo] = []
+        raw_runtimes = listed.get("runtimes") or []
+        if isinstance(raw_runtimes, list):
+            for rt in raw_runtimes:
+                if not isinstance(rt, dict) or not rt.get("name"):
+                    continue
+                name = str(rt["name"]).strip()
+                if not name:
+                    continue
+                spec = rt.get("runtimeSpec") or rt.get("runtime_spec") or {}
+                if not isinstance(spec, dict):
+                    spec = {}
+                variant = _normalize_variant(spec.get("variant"))
+                raw_acc = str(spec.get("accelerator") or "NONE").strip()
+                acc = raw_acc.upper() if raw_acc else "NONE"
+                shape = _normalize_shape(spec.get("shape", "SHAPE_STANDARD"))
+                shape_label = _shape_display_label(shape)
+                if variant == "VARIANT_GPU":
+                    label = (
+                        f"NVIDIA {acc} · {shape_label}"
+                        if acc != "NONE"
+                        else f"GPU · {shape_label}"
+                    )
+                elif variant == "VARIANT_TPU":
+                    label = f"TPU {acc} · {shape_label}"
+                elif variant == "VARIANT_CPU":
+                    label = f"CPU · {shape_label}"
+                else:
+                    label = f"CPU · {shape_label}" if acc == "NONE" else f"{acc} · {shape_label}"
+
+                runtimes.append(
+                    ExternalRuntimeInfo(
+                        name=name,
+                        variant=variant,
+                        accelerator=acc,
+                        shape=shape,
+                        label=label,
+                        managed_by_app=bool(managed_runtime_name and name == managed_runtime_name),
+                    )
+                )
+
+        external_count = sum(1 for rt in runtimes if not rt.managed_by_app)
+        return ExternalRuntimesResponse(runtimes=runtimes, external_count=external_count)
+
+    async def delete_runtime_by_name(
+        self,
+        *,
+        access_token: str,
+        runtime_name: str,
+        runtime_endpoint: Optional[str] = None,
+    ) -> None:
+        """Delete a Colab runtime by validated resource name (`runtimes/<id>`)."""
+        safe_name = validate_runtime_name(runtime_name)
+        endpoint = self._validate_mcp_endpoint(runtime_endpoint)
+        await self._call_mcp_tool(
+            tool_name="delete_runtime",
+            arguments={"name": safe_name, "allowMissing": True},
+            access_token=access_token,
+            endpoint=endpoint,
+            timeout_seconds=20.0,
+        )
+
     async def _create_runtime_with_retries(
         self,
         *,
@@ -887,12 +1072,65 @@ class ColabBridge:
         raise last_exc
 
     @staticmethod
-    def _build_candidate_gpu_specs(
+    def _build_candidate_runtime_specs(
         *,
         specs_payload: Optional[dict[str, Any]],
         requested_accelerator: Optional[str],
         requested_shape: Optional[RuntimeShape],
+        requested_variant: Optional[RuntimeVariant] = None,
     ) -> list[dict[str, Any]]:
+        effective_variant: Optional[RuntimeVariant] = (
+            None
+            if requested_variant in (None, "VARIANT_UNSPECIFIED")
+            else requested_variant
+        )
+        norm_acc = requested_accelerator.upper() if requested_accelerator else None
+
+        if effective_variant == "VARIANT_CPU":
+            if norm_acc and norm_acc != "NONE":
+                raise ValueError("Cannot specify a GPU accelerator when variant is VARIANT_CPU.")
+            return [
+                {
+                    "variant": "VARIANT_CPU",
+                    "shape": requested_shape or "SHAPE_STANDARD",
+                }
+            ]
+
+        if norm_acc == "NONE":
+            return [
+                {
+                    "variant": "VARIANT_CPU",
+                    "shape": requested_shape or "SHAPE_STANDARD",
+                }
+            ]
+
+        if norm_acc:
+            target_variant: RuntimeVariant = effective_variant or "VARIANT_GPU"
+            return [
+                {
+                    "variant": target_variant,
+                    "accelerator": norm_acc,
+                    "shape": requested_shape or "SHAPE_STANDARD",
+                }
+            ]
+
+        if effective_variant is not None:
+            if effective_variant == "VARIANT_GPU":
+                selected = (
+                    _select_gpu_runtime_spec(specs_payload)
+                    if specs_payload
+                    else dict(DEFAULT_GPU_RUNTIME_SPEC)
+                )
+                if requested_shape:
+                    selected["shape"] = requested_shape
+                return [selected]
+            return [
+                {
+                    "variant": effective_variant,
+                    "shape": requested_shape or "SHAPE_STANDARD",
+                }
+            ]
+
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
 
@@ -908,14 +1146,11 @@ class ColabBridge:
                     }
                 )
 
-        if requested_accelerator:
-            _add(requested_accelerator, requested_shape or "SHAPE_STANDARD")
-
         if specs_payload:
             parsed = parse_runtime_specs_response(specs_payload)
             for opt in parsed.specs:
                 if opt.variant == "VARIANT_GPU" and opt.eligible:
-                    _add(opt.accelerator, opt.shape)
+                    _add(opt.accelerator, requested_shape or opt.shape)
 
         if not candidates:
             fallback_shape: RuntimeShape = requested_shape or "SHAPE_STANDARD"
@@ -924,13 +1159,41 @@ class ColabBridge:
         return candidates
 
     @staticmethod
+    def _build_candidate_gpu_specs(
+        *,
+        specs_payload: Optional[dict[str, Any]],
+        requested_accelerator: Optional[str],
+        requested_shape: Optional[RuntimeShape],
+        requested_variant: Optional[RuntimeVariant] = None,
+    ) -> list[dict[str, Any]]:
+        return ColabBridge._build_candidate_runtime_specs(
+            specs_payload=specs_payload,
+            requested_accelerator=requested_accelerator,
+            requested_shape=requested_shape,
+            requested_variant=requested_variant,
+        )
+
+    @staticmethod
     def _build_unavailable_error(
         *,
         reason: ColabUnavailableReason,
         tried_specs: list[str],
         raw_error: str,
+        explicit_profile: Optional[str] = None,
     ) -> ColabRuntimeUnavailableError:
         if reason == "FAILED_PRECONDITION":
+            if explicit_profile:
+                return ColabRuntimeUnavailableError(
+                    reason=reason,
+                    status_code=409,
+                    tried_specs=tried_specs,
+                    raw_error=raw_error,
+                    user_message=(
+                        f"Seçtiğiniz donanım ({explicit_profile}) şu an kapasite dışı veya "
+                        "hesabınızda kullanılamıyor; otomatik olarak başka bir GPU'ya (ör. T4) "
+                        "geçilmedi. Farklı bir profil seçip tekrar deneyebilirsiniz."
+                    ),
+                )
             tried_text = ", ".join(tried_specs) if tried_specs else "Varsayılan GPU"
             return ColabRuntimeUnavailableError(
                 reason=reason,
@@ -981,14 +1244,28 @@ class ColabBridge:
         runtime_endpoint: Optional[str] = None,
         accelerator: Optional[str] = None,
         shape: Optional[RuntimeShape] = None,
+        variant: Optional[RuntimeVariant] = None,
+        reuse_existing: bool = True,
     ) -> ColabRuntimeStartResult:
         endpoint = self._validate_mcp_endpoint(runtime_endpoint)
         safe_notebook_id = validate_notebook_id(notebook_id)
         requested_accelerator = validate_accelerator(accelerator)
         requested_shape = shape
+        effective_variant: Optional[RuntimeVariant] = (
+            None if variant in (None, "VARIANT_UNSPECIFIED") else variant
+        )
+        if effective_variant == "VARIANT_CPU" and requested_accelerator not in (None, "NONE"):
+            raise ValueError("Cannot specify a GPU accelerator when variant is VARIANT_CPU.")
+        if effective_variant == "VARIANT_CPU":
+            requested_accelerator = None
+        is_explicit_selection = bool(
+            requested_accelerator is not None or effective_variant is not None
+        )
+
         runtime_session_id: Optional[str] = None
         runtime_name: Optional[str] = None
         created_new_runtime = False
+        provisioned_variant: RuntimeVariant = effective_variant or "VARIANT_GPU"
         provisioned_accelerator: Optional[str] = None
         provisioned_shape: Optional[RuntimeShape] = None
         fallback_notice: Optional[str] = None
@@ -1015,65 +1292,100 @@ class ColabBridge:
                 )
 
         try:
-            listed = await self._call_mcp_tool(
-                tool_name="list_runtimes",
-                arguments={},
-                access_token=access_token,
-                endpoint=endpoint,
-                timeout_seconds=30.0,
-            )
-            raw_runtimes = listed.get("runtimes") or []
-            if isinstance(raw_runtimes, list):
-                for rt in raw_runtimes:
-                    if not isinstance(rt, dict) or not rt.get("name"):
-                        continue
-                    spec = rt.get("runtimeSpec") or rt.get("runtime_spec") or {}
-                    if not isinstance(spec, dict):
-                        continue
-                    if str(spec.get("variant", "")).upper() != "VARIANT_GPU":
-                        continue
-                    rt_acc = str(spec.get("accelerator", "")).upper()
-                    rt_shape = _normalize_shape(spec.get("shape", "SHAPE_STANDARD"))
-                    if requested_accelerator and rt_acc != requested_accelerator:
-                        continue
-                    if requested_shape and rt_shape != requested_shape:
-                        continue
-                    runtime_name = str(rt["name"])
-                    provisioned_accelerator = rt_acc or None
-                    provisioned_shape = rt_shape
-                    break
+            if reuse_existing:
+                listed = await self._call_mcp_tool(
+                    tool_name="list_runtimes",
+                    arguments={},
+                    access_token=access_token,
+                    endpoint=endpoint,
+                    timeout_seconds=30.0,
+                )
+                raw_runtimes = listed.get("runtimes") or []
+                if isinstance(raw_runtimes, list):
+                    for rt in raw_runtimes:
+                        if not isinstance(rt, dict) or not rt.get("name"):
+                            continue
+                        spec = rt.get("runtimeSpec") or rt.get("runtime_spec") or {}
+                        if not isinstance(spec, dict):
+                            continue
+                        rt_variant = _normalize_variant(spec.get("variant"))
+                        rt_acc = str(spec.get("accelerator") or "NONE").strip().upper()
+                        rt_shape = _normalize_shape(spec.get("shape", "SHAPE_STANDARD"))
+                        if effective_variant is not None:
+                            if rt_variant != effective_variant:
+                                continue
+                        elif requested_accelerator == "NONE":
+                            if rt_variant != "VARIANT_CPU":
+                                continue
+                        elif rt_variant != "VARIANT_GPU":
+                            continue
+                        if requested_accelerator and requested_accelerator != "NONE":
+                            if rt_acc != requested_accelerator:
+                                continue
+                        if requested_shape and rt_shape != requested_shape:
+                            continue
+                        runtime_name = str(rt["name"])
+                        provisioned_variant = rt_variant
+                        provisioned_accelerator = (
+                            None if rt_variant == "VARIANT_CPU" or rt_acc == "NONE" else rt_acc
+                        )
+                        provisioned_shape = rt_shape
+                        break
 
             if not runtime_name:
                 specs_payload: Optional[dict[str, Any]] = None
-                try:
-                    specs_payload = await self._call_mcp_tool(
-                        tool_name="list_runtime_specs",
-                        arguments={},
-                        access_token=access_token,
-                        endpoint=endpoint,
-                        timeout_seconds=30.0,
-                    )
-                except Exception as specs_exc:
-                    if not requested_accelerator:
-                        raise
-                    logger.debug(
-                        "list_runtime_specs unavailable during explicit GPU start (%s): %s",
-                        requested_accelerator,
-                        specs_exc,
-                    )
+                should_query_specs = (not is_explicit_selection) or (
+                    effective_variant == "VARIANT_GPU" and requested_accelerator in (None, "NONE")
+                )
+                if should_query_specs:
+                    try:
+                        specs_payload = await self._call_mcp_tool(
+                            tool_name="list_runtime_specs",
+                            arguments={},
+                            access_token=access_token,
+                            endpoint=endpoint,
+                            timeout_seconds=30.0,
+                        )
+                    except Exception as specs_exc:
+                        if not is_explicit_selection:
+                            raise
+                        logger.debug(
+                            "list_runtime_specs unavailable during explicit runtime start (%s): %s",
+                            effective_variant,
+                            specs_exc,
+                        )
 
-                candidates = self._build_candidate_gpu_specs(
+                candidates = self._build_candidate_runtime_specs(
                     specs_payload=specs_payload,
                     requested_accelerator=requested_accelerator,
                     requested_shape=requested_shape,
+                    requested_variant=effective_variant,
                 )
 
                 created: Optional[dict[str, Any]] = None
                 chosen_spec: Optional[dict[str, Any]] = None
+                explicit_profile_label: Optional[str] = None
                 for candidate in candidates:
-                    cand_acc = str(candidate["accelerator"])
-                    cand_shape = _normalize_shape(candidate["shape"])
-                    tried_specs.append(f"{cand_acc} ({_shape_display_label(cand_shape)})")
+                    cand_variant = _normalize_variant(candidate.get("variant"))
+                    cand_acc = str(candidate.get("accelerator") or "").strip().upper()
+                    cand_shape = _normalize_shape(candidate.get("shape"))
+                    if cand_variant == "VARIANT_CPU":
+                        spec_label = f"CPU · {_shape_display_label(cand_shape)}"
+                    elif cand_acc:
+                        spec_label = f"{cand_acc} ({_shape_display_label(cand_shape)})"
+                    else:
+                        spec_label = f"{cand_variant} ({_shape_display_label(cand_shape)})"
+                    tried_specs.append(spec_label)
+                    if is_explicit_selection:
+                        explicit_profile_label = (
+                            f"CPU · {_shape_display_label(cand_shape)}"
+                            if cand_variant == "VARIANT_CPU"
+                            else (
+                                f"NVIDIA {cand_acc} · {_shape_display_label(cand_shape)}"
+                                if cand_variant == "VARIANT_GPU" and cand_acc
+                                else spec_label
+                            )
+                        )
                     try:
                         created = await self._create_runtime_with_retries(
                             spec=candidate,
@@ -1088,9 +1400,11 @@ class ColabBridge:
                         mcp_reason = reason
                         if reason == "FAILED_PRECONDITION":
                             logger.info(
-                                "Colab GPU spec %s (%s) returned FAILED_PRECONDITION; trying next eligible spec.",
-                                cand_acc,
-                                cand_shape,
+                                "Colab runtime spec %s returned FAILED_PRECONDITION%s",
+                                spec_label,
+                                "; strict mode blocks fallback."
+                                if is_explicit_selection
+                                else "; trying next eligible spec.",
                             )
                             continue
                         raise
@@ -1100,6 +1414,7 @@ class ColabBridge:
                         reason=mcp_reason or "FAILED_PRECONDITION",
                         tried_specs=tried_specs,
                         raw_error=str(mcp_error or "Precondition check failed."),
+                        explicit_profile=explicit_profile_label if is_explicit_selection else None,
                     )
 
                 created_name = created.get("name")
@@ -1107,18 +1422,14 @@ class ColabBridge:
                     raise ColabBridgeError("Colab MCP create_runtime response missing runtime 'name'.")
                 runtime_name = str(created_name)
                 created_new_runtime = True
-                provisioned_accelerator = str(chosen_spec["accelerator"])
-                provisioned_shape = _normalize_shape(chosen_spec["shape"])
-
-                if requested_accelerator and (
-                    provisioned_accelerator != requested_accelerator
-                    or (requested_shape and provisioned_shape != requested_shape)
-                ):
-                    fallback_notice = (
-                        f"Seçilen {requested_accelerator} şu an kapasite dışı; otomatik olarak "
-                        f"NVIDIA {provisioned_accelerator} · {_shape_display_label(provisioned_shape)} "
-                        "ile bağlanıldı."
-                    )
+                provisioned_variant = _normalize_variant(chosen_spec.get("variant"))
+                chosen_acc = str(chosen_spec.get("accelerator") or "").strip().upper()
+                provisioned_accelerator = (
+                    None
+                    if provisioned_variant == "VARIANT_CPU" or not chosen_acc
+                    else chosen_acc
+                )
+                provisioned_shape = _normalize_shape(chosen_spec.get("shape"))
 
             session_data = await self._call_mcp_tool(
                 tool_name="create_session",
@@ -1131,7 +1442,7 @@ class ColabBridge:
             if not session_name:
                 raise ColabBridgeError("Colab MCP create_session response missing session 'name'.")
             runtime_session_id = str(session_name)
-        except ColabRuntimeUnavailableError:
+        except (ColabRuntimeUnavailableError, ValueError):
             await _cleanup_created_runtime()
             raise
         except Exception as exc:
@@ -1177,15 +1488,35 @@ class ColabBridge:
                     f"Google Colab GPU runtime bağlantısı kurulamadı: {mcp_error}"
                 ) from mcp_error
 
-        try:
-            gpu = await self.query_gpu_info(
-                access_token=access_token,
-                runtime_session_id=runtime_session_id,
-                runtime_endpoint=endpoint,
-            )
-        except Exception:
-            await _cleanup_created_runtime()
-            raise
+        gpu: Optional[GpuInfo] = None
+        if provisioned_variant == "VARIANT_CPU":
+            try:
+                gpu = await self.query_gpu_info(
+                    access_token=access_token,
+                    runtime_session_id=runtime_session_id,
+                    runtime_endpoint=endpoint,
+                )
+            except Exception as gpu_exc:
+                reason = _classify_mcp_error_reason(gpu_exc)
+                if reason in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+                    await _cleanup_created_runtime()
+                    raise
+                logger.debug(
+                    "No GPU detected on VARIANT_CPU runtime %s (expected): %s",
+                    runtime_session_id,
+                    gpu_exc,
+                )
+                gpu = None
+        else:
+            try:
+                gpu = await self.query_gpu_info(
+                    access_token=access_token,
+                    runtime_session_id=runtime_session_id,
+                    runtime_endpoint=endpoint,
+                )
+            except Exception:
+                await _cleanup_created_runtime()
+                raise
         system_ram_total_gb = await self.query_system_ram_gb(
             access_token=access_token,
             runtime_session_id=runtime_session_id,

@@ -18,6 +18,9 @@ from app.schemas.models import (
     StorageTarget,
 )
 from app.schemas.runtime import (
+    ColabSubscriptionResponse,
+    ExternalRuntimeInfo,
+    ExternalRuntimesResponse,
     GpuInfo,
     HeartbeatRequest,
     HeartbeatResponse,
@@ -31,6 +34,7 @@ from app.schemas.runtime import (
     RuntimeStatusResponse,
     RuntimeStopResponse,
     RuntimeVariant,
+    SubscriptionTier,
     VramTier,
 )
 from app.schemas.ws import (
@@ -67,6 +71,10 @@ __all__ = [
     "VramTier",
     "RuntimeVariant",
     "RuntimeShape",
+    "SubscriptionTier",
+    "ColabSubscriptionResponse",
+    "ExternalRuntimeInfo",
+    "ExternalRuntimesResponse",
     "GpuInfo",
     "RuntimeSpecOption",
     "RuntimeSpecsResponse",

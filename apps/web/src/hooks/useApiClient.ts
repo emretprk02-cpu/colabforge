@@ -6,17 +6,23 @@ import {
   ApiError,
   deployModel,
   fetchCompatibleModels,
+  fetchExternalRuntimes,
   fetchNotebookContent,
   fetchNotebooks,
   fetchRuntimeSpecs,
   fetchRuntimeStatus,
+  fetchSubscription,
   logout,
   sendRestHeartbeat,
   startRuntime,
   stopRuntime,
 } from "@/lib/api";
 import { useIdeStore } from "@/store/ideStore";
-import type { HeartbeatSource, StorageTarget } from "@/types/agent";
+import type {
+  HeartbeatSource,
+  RuntimeStatusResponse,
+  StorageTarget,
+} from "@/types/agent";
 
 function errorToMessage(err: unknown): string {
   if (err instanceof ApiError) {
@@ -28,6 +34,80 @@ function errorToMessage(err: unknown): string {
   return "Beklenmeyen bir hata oluştu.";
 }
 
+function syncSelectedSpecFromStatus(status: RuntimeStatusResponse): void {
+  const s = useIdeStore.getState();
+  const specs = s.runtimeSpecs;
+
+  if (status.gpu) {
+    const gpuNameUpper = status.gpu.name.toUpperCase();
+    const gpuMatches = specs.filter(
+      (spec) =>
+        spec.variant === "VARIANT_GPU" &&
+        spec.accelerator !== "NONE" &&
+        gpuNameUpper.includes(spec.accelerator.toUpperCase())
+    );
+    if (gpuMatches.length > 0) {
+      let best =
+        gpuMatches.find((spec) => spec.shape === s.selectedShape) ??
+        gpuMatches[0];
+      if (status.system_ram_total_gb !== null) {
+        const measuredRam = status.system_ram_total_gb;
+        const withExpected = gpuMatches.filter(
+          (spec) => spec.expected_ram_gb !== null
+        );
+        if (withExpected.length > 0) {
+          best = withExpected.reduce((closest, candidate) => {
+            const closestDiff = Math.abs(
+              (closest.expected_ram_gb ?? measuredRam) - measuredRam
+            );
+            const candidateDiff = Math.abs(
+              (candidate.expected_ram_gb ?? measuredRam) - measuredRam
+            );
+            if (candidateDiff < closestDiff) return candidate;
+            if (
+              candidateDiff === closestDiff &&
+              candidate.shape === s.selectedShape
+            ) {
+              return candidate;
+            }
+            return closest;
+          });
+        }
+      }
+      s.setSelectedGpuSpec(best.variant, best.accelerator, best.shape);
+    }
+    return;
+  }
+
+  if (status.state === "running" || status.state === "warning_25m") {
+    const cpuSpecs = specs.filter((spec) => spec.variant === "VARIANT_CPU");
+    if (cpuSpecs.length > 0) {
+      const preferredShape =
+        s.selectedVariant === "VARIANT_CPU" && s.selectedShape
+          ? s.selectedShape
+          : status.system_ram_total_gb !== null &&
+              status.system_ram_total_gb >= 24
+            ? "SHAPE_HIGHMEM"
+            : "SHAPE_STANDARD";
+      const bestCpu =
+        cpuSpecs.find((spec) => spec.shape === preferredShape) ?? cpuSpecs[0];
+      s.setSelectedGpuSpec(
+        bestCpu.variant,
+        bestCpu.accelerator,
+        bestCpu.shape
+      );
+    } else {
+      s.setSelectedGpuSpec(
+        "VARIANT_CPU",
+        "NONE",
+        s.selectedVariant === "VARIANT_CPU" && s.selectedShape
+          ? s.selectedShape
+          : "SHAPE_STANDARD"
+      );
+    }
+  }
+}
+
 export function useApiClient(
   sendWsHeartbeat?: (source: "user" | "extend_button") => boolean
 ) {
@@ -37,6 +117,7 @@ export function useApiClient(
   const runtimePollSeqRef = useRef<number>(0);
   const runtimeLifecycleSeqRef = useRef<number>(0);
   const activeRuntimeMutationsRef = useRef<number>(0);
+  const externalRuntimesReqSeqRef = useRef<number>(0);
   const deployReqSeqRef = useRef<number>(0);
 
   useEffect(() => {
@@ -146,6 +227,67 @@ export function useApiClient(
     [captureSessionToken, handleUnauthorized, isSessionCurrent]
   );
 
+  const refreshSubscription = useCallback(async () => {
+    const session = captureSessionToken();
+    useIdeStore.getState().setSubscriptionLoading(true);
+    try {
+      const sub = await fetchSubscription();
+      if (!isSessionCurrent(session)) return null;
+      useIdeStore.getState().setSubscription(sub);
+      return sub;
+    } catch (err) {
+      if (!isSessionCurrent(session)) return null;
+      if (handleUnauthorized(err)) return null;
+      return null;
+    } finally {
+      if (isSessionCurrent(session)) {
+        useIdeStore.getState().setSubscriptionLoading(false);
+      }
+    }
+  }, [captureSessionToken, handleUnauthorized, isSessionCurrent]);
+
+  const refreshExternalRuntimes = useCallback(async () => {
+    const session = captureSessionToken();
+    if (activeRuntimeMutationsRef.current > 0) {
+      return null;
+    }
+    const reqSeq = ++externalRuntimesReqSeqRef.current;
+    const lifecycleSeqSnapshot = runtimeLifecycleSeqRef.current;
+    useIdeStore.getState().setExternalRuntimesLoading(true);
+    try {
+      const data = await fetchExternalRuntimes();
+      if (
+        !isSessionCurrent(session) ||
+        activeRuntimeMutationsRef.current > 0 ||
+        reqSeq !== externalRuntimesReqSeqRef.current ||
+        lifecycleSeqSnapshot !== runtimeLifecycleSeqRef.current
+      ) {
+        return null;
+      }
+      const externalOnly = data.runtimes.filter((rt) => !rt.managed_by_app);
+      useIdeStore.getState().setExternalRuntimes(externalOnly);
+      return externalOnly;
+    } catch (err) {
+      if (
+        !isSessionCurrent(session) ||
+        activeRuntimeMutationsRef.current > 0 ||
+        reqSeq !== externalRuntimesReqSeqRef.current ||
+        lifecycleSeqSnapshot !== runtimeLifecycleSeqRef.current
+      ) {
+        return null;
+      }
+      if (handleUnauthorized(err)) return null;
+      return null;
+    } finally {
+      if (
+        isSessionCurrent(session) &&
+        reqSeq === externalRuntimesReqSeqRef.current
+      ) {
+        useIdeStore.getState().setExternalRuntimesLoading(false);
+      }
+    }
+  }, [captureSessionToken, handleUnauthorized, isSessionCurrent]);
+
   const refreshRuntimeSpecs = useCallback(async () => {
     const session = captureSessionToken();
     useIdeStore.getState().setRuntimeSpecsLoading(true);
@@ -153,36 +295,14 @@ export function useApiClient(
       const data = await fetchRuntimeSpecs();
       if (!isSessionCurrent(session)) return null;
       const s = useIdeStore.getState();
-      s.setRuntimeSpecs(data.specs);
-
-      const currentValid =
-        s.selectedAccelerator !== null &&
-        s.selectedShape !== null &&
-        data.specs.some(
-          (spec) =>
-            spec.eligible &&
-            spec.accelerator === s.selectedAccelerator &&
-            spec.shape === s.selectedShape
-        );
-
-      if (!currentValid) {
-        const defaultMatch =
-          data.default_accelerator && data.default_shape
-            ? data.specs.find(
-                (spec) =>
-                  spec.eligible &&
-                  spec.accelerator === data.default_accelerator &&
-                  spec.shape === data.default_shape
-              )
-            : undefined;
-        const firstEligible = data.specs.find((spec) => spec.eligible);
-        const chosen = defaultMatch ?? firstEligible ?? null;
-
-        if (chosen) {
-          s.setSelectedGpuSpec(chosen.accelerator, chosen.shape);
-        } else {
-          s.setSelectedGpuSpec(null, null);
-        }
+      s.setRuntimeSpecs(data.specs, data.default_accelerator, data.default_shape);
+      const currentRuntime = useIdeStore.getState().runtime;
+      if (
+        currentRuntime &&
+        (currentRuntime.state === "running" ||
+          currentRuntime.state === "warning_25m")
+      ) {
+        syncSelectedSpecFromStatus(currentRuntime);
       }
       return data;
     } catch (err) {
@@ -191,7 +311,7 @@ export function useApiClient(
       useIdeStore.getState().appendTerminalEntry({
         level: "info",
         source: "runtime",
-        text: `GPU seçenekleri alınamadı: ${errorToMessage(err)}`,
+        text: `GPU/CPU seçenekleri alınamadı: ${errorToMessage(err)}`,
       });
       return null;
     } finally {
@@ -201,127 +321,218 @@ export function useApiClient(
     }
   }, [captureSessionToken, handleUnauthorized, isSessionCurrent]);
 
-  const refreshRuntime = useCallback(async () => {
-    const session = captureSessionToken();
-    if (activeRuntimeMutationsRef.current > 0) {
-      return null;
-    }
-    const pollSeq = ++runtimePollSeqRef.current;
-    const reqSeqSnapshot = runtimeReqSeqRef.current;
-    try {
-      const status = await fetchRuntimeStatus();
-      if (
-        !isSessionCurrent(session) ||
-        activeRuntimeMutationsRef.current > 0 ||
-        pollSeq !== runtimePollSeqRef.current ||
-        reqSeqSnapshot !== runtimeReqSeqRef.current
-      ) {
+  const refreshRuntime = useCallback(
+    async (options?: { preserveError?: boolean }) => {
+      const session = captureSessionToken();
+      if (activeRuntimeMutationsRef.current > 0) {
         return null;
       }
-      const store = useIdeStore.getState();
-      const prevRuntime = store.runtime;
-      const prevVram = prevRuntime?.gpu?.vram_total_gb ?? null;
-      const nextVram = status.gpu?.vram_total_gb ?? null;
-      const transitionedInactive =
-        prevRuntime !== null &&
-        (prevRuntime.state === "running" ||
-          prevRuntime.state === "warning_25m" ||
-          prevRuntime.gpu !== null) &&
-        (status.state === "auto_closed" ||
-          status.state === "disconnected" ||
-          status.state === "error" ||
-          status.gpu === null);
-
-      store.setRuntime(status);
-      store.setRuntimeError(null);
-      if (prevRuntime !== null && (prevVram !== nextVram || transitionedInactive)) {
-        void refreshModels(status.gpu?.vram_total_gb);
-      }
-      return status;
-    } catch (err) {
-      if (
-        !isSessionCurrent(session) ||
-        activeRuntimeMutationsRef.current > 0 ||
-        pollSeq !== runtimePollSeqRef.current ||
-        reqSeqSnapshot !== runtimeReqSeqRef.current
-      ) {
-        return null;
-      }
-      if (handleUnauthorized(err)) return null;
-      useIdeStore.getState().setRuntimeError(errorToMessage(err));
-      return null;
-    }
-  }, [captureSessionToken, handleUnauthorized, isSessionCurrent, refreshModels]);
-
-  const handleStartRuntime = useCallback(async () => {
-    const session = captureSessionToken();
-    const lifecycleSeq = ++runtimeLifecycleSeqRef.current;
-    runtimeReqSeqRef.current += 1;
-    const store = useIdeStore.getState();
-    store.setRuntimeBusy(true);
-    store.setRuntimeError(null);
-    store.appendTerminalEntry({
-      level: "info",
-      source: "runtime",
-      text: "Colab GPU oturumu başlatılıyor ve nvidia-smi okunuyor...",
-    });
-
-    try {
-      const currentState = useIdeStore.getState();
-      const activeNotebookId = currentState.activeNotebook?.id ?? null;
-      activeRuntimeMutationsRef.current += 1;
-      let status;
+      const pollSeq = ++runtimePollSeqRef.current;
+      const reqSeqSnapshot = runtimeReqSeqRef.current;
       try {
-        status = await startRuntime({
-          notebook_id: activeNotebookId,
-          accelerator: currentState.selectedAccelerator,
-          shape: currentState.selectedShape,
+        const status = await fetchRuntimeStatus();
+        if (
+          !isSessionCurrent(session) ||
+          activeRuntimeMutationsRef.current > 0 ||
+          pollSeq !== runtimePollSeqRef.current ||
+          reqSeqSnapshot !== runtimeReqSeqRef.current
+        ) {
+          return null;
+        }
+        const store = useIdeStore.getState();
+        const prevRuntime = store.runtime;
+        const prevVram = prevRuntime?.gpu?.vram_total_gb ?? null;
+        const nextVram = status.gpu?.vram_total_gb ?? null;
+        const transitionedInactive =
+          prevRuntime !== null &&
+          (prevRuntime.state === "running" ||
+            prevRuntime.state === "warning_25m" ||
+            prevRuntime.gpu !== null) &&
+          (status.state === "auto_closed" ||
+            status.state === "disconnected" ||
+            status.state === "error" ||
+            status.gpu === null);
+
+        store.setRuntime(status);
+        if (!options?.preserveError) {
+          store.setRuntimeError(null);
+        }
+        if (
+          (status.state === "running" || status.state === "warning_25m") &&
+          (prevRuntime === null ||
+            prevVram !== nextVram ||
+            prevRuntime.state !== status.state)
+        ) {
+          syncSelectedSpecFromStatus(status);
+        }
+        if (
+          prevRuntime !== null &&
+          (prevVram !== nextVram || transitionedInactive)
+        ) {
+          void refreshModels(status.gpu?.vram_total_gb);
+        }
+        return status;
+      } catch (err) {
+        if (
+          !isSessionCurrent(session) ||
+          activeRuntimeMutationsRef.current > 0 ||
+          pollSeq !== runtimePollSeqRef.current ||
+          reqSeqSnapshot !== runtimeReqSeqRef.current
+        ) {
+          return null;
+        }
+        if (handleUnauthorized(err)) return null;
+        if (!options?.preserveError) {
+          useIdeStore.getState().setRuntimeError(errorToMessage(err));
+        }
+        return null;
+      }
+    },
+    [captureSessionToken, handleUnauthorized, isSessionCurrent, refreshModels]
+  );
+
+  const handleStartRuntime = useCallback(
+    async (terminateExternalRuntimes = false) => {
+      const initialState = useIdeStore.getState();
+      if (
+        !terminateExternalRuntimes &&
+        initialState.externalRuntimes.length > 0
+      ) {
+        initialState.setPendingExternalRuntimes(initialState.externalRuntimes);
+        return;
+      }
+      if (terminateExternalRuntimes) {
+        initialState.setPendingExternalRuntimes(null);
+      }
+
+      const session = captureSessionToken();
+      const lifecycleSeq = ++runtimeLifecycleSeqRef.current;
+      runtimeReqSeqRef.current += 1;
+      const store = useIdeStore.getState();
+      store.setRuntimeBusy(true);
+      store.setRuntimeError(null);
+      store.appendTerminalEntry({
+        level: "info",
+        source: "runtime",
+        text:
+          store.selectedVariant === "VARIANT_CPU"
+            ? "Colab CPU oturumu başlatılıyor..."
+            : "Colab GPU oturumu başlatılıyor ve nvidia-smi okunuyor...",
+      });
+
+      try {
+        const currentState = useIdeStore.getState();
+        const activeNotebookId = currentState.activeNotebook?.id ?? null;
+        activeRuntimeMutationsRef.current += 1;
+        let status;
+        try {
+          status = await startRuntime({
+            notebook_id: activeNotebookId,
+            variant: currentState.selectedVariant,
+            accelerator:
+              currentState.selectedVariant === "VARIANT_CPU"
+                ? null
+                : currentState.selectedAccelerator,
+            shape: currentState.selectedShape,
+            terminate_external_runtimes: terminateExternalRuntimes,
+          });
+        } finally {
+          activeRuntimeMutationsRef.current = Math.max(
+            0,
+            activeRuntimeMutationsRef.current - 1
+          );
+        }
+        if (
+          !isSessionCurrent(session) ||
+          lifecycleSeq !== runtimeLifecycleSeqRef.current
+        ) {
+          return;
+        }
+        const s = useIdeStore.getState();
+        s.setRuntime(status);
+        syncSelectedSpecFromStatus(status);
+        s.appendTerminalEntry({
+          level: "success",
+          source: "runtime",
+          text: status.gpu
+            ? `GPU hazır: ${status.gpu.name} (${status.gpu.vram_total_gb.toFixed(1)} GB VRAM${
+                status.system_ram_total_gb !== null
+                  ? ` · ${status.system_ram_total_gb.toFixed(1)} GB RAM`
+                  : ""
+              })`
+            : status.message ??
+              (status.system_ram_total_gb !== null
+                ? `CPU çalışma zamanı hazır (${status.system_ram_total_gb.toFixed(1)} GB RAM)`
+                : "Çalışma zamanı başlatıldı."),
         });
+        if (
+          status.gpu &&
+          status.message &&
+          status.message.trim().length > 0 &&
+          !status.message.startsWith("Connected to ")
+        ) {
+          s.appendTerminalEntry({
+            level: "info",
+            source: "runtime",
+            text: status.message,
+          });
+        }
+        // Immediately refresh model catalog based on detected real VRAM & reconcile external runtimes
+        await Promise.all([
+          refreshModels(status.gpu?.vram_total_gb),
+          refreshExternalRuntimes(),
+        ]);
+      } catch (err) {
+        if (
+          !isSessionCurrent(session) ||
+          lifecycleSeq !== runtimeLifecycleSeqRef.current
+        ) {
+          return;
+        }
+        if (handleUnauthorized(err)) return;
+        if (
+          err instanceof ApiError &&
+          err.code === "EXTERNAL_RUNTIMES_ACTIVE" &&
+          err.externalRuntimes
+        ) {
+          const s = useIdeStore.getState();
+          s.setRuntimeError(null);
+          s.setExternalRuntimes(err.externalRuntimes);
+          s.setPendingExternalRuntimes(err.externalRuntimes);
+          s.appendTerminalEntry({
+            level: "info",
+            source: "runtime",
+            text: err.detail,
+          });
+          return;
+        }
+        const msg = errorToMessage(err);
+        const s = useIdeStore.getState();
+        s.setRuntimeError(msg);
+        s.appendTerminalEntry({
+          level: "error",
+          source: "runtime",
+          text: `Oturum başlatma hatası: ${msg}`,
+        });
+        await Promise.all([
+          refreshRuntime({ preserveError: true }),
+          refreshExternalRuntimes(),
+        ]);
       } finally {
-        activeRuntimeMutationsRef.current = Math.max(
-          0,
-          activeRuntimeMutationsRef.current - 1
-        );
+        if (isSessionCurrent(session)) {
+          useIdeStore.getState().setRuntimeBusy(false);
+        }
       }
-      if (
-        !isSessionCurrent(session) ||
-        lifecycleSeq !== runtimeLifecycleSeqRef.current
-      ) {
-        return;
-      }
-      const s = useIdeStore.getState();
-      s.setRuntime(status);
-      s.appendTerminalEntry({
-        level: "success",
-        source: "runtime",
-        text: status.gpu
-          ? `GPU hazır: ${status.gpu.name} (${status.gpu.vram_total_gb.toFixed(1)} GB VRAM)`
-          : status.message ?? "Çalışma zamanı başlatıldı.",
-      });
-      // Immediately refresh model catalog based on detected real VRAM
-      await refreshModels(status.gpu?.vram_total_gb);
-    } catch (err) {
-      if (
-        !isSessionCurrent(session) ||
-        lifecycleSeq !== runtimeLifecycleSeqRef.current
-      ) {
-        return;
-      }
-      if (handleUnauthorized(err)) return;
-      const msg = errorToMessage(err);
-      const s = useIdeStore.getState();
-      s.setRuntimeError(msg);
-      s.appendTerminalEntry({
-        level: "error",
-        source: "runtime",
-        text: `Oturum başlatma hatası: ${msg}`,
-      });
-    } finally {
-      if (isSessionCurrent(session)) {
-        useIdeStore.getState().setRuntimeBusy(false);
-      }
-    }
-  }, [captureSessionToken, handleUnauthorized, isSessionCurrent, refreshModels]);
+    },
+    [
+      captureSessionToken,
+      handleUnauthorized,
+      isSessionCurrent,
+      refreshExternalRuntimes,
+      refreshModels,
+      refreshRuntime,
+    ]
+  );
 
   const handleStopRuntime = useCallback(async () => {
     const session = captureSessionToken();
@@ -356,7 +567,7 @@ export function useApiClient(
         source: "runtime",
         text: res.message,
       });
-      await refreshRuntime();
+      await Promise.all([refreshRuntime(), refreshExternalRuntimes()]);
       if (
         !isSessionCurrent(session) ||
         lifecycleSeq !== runtimeLifecycleSeqRef.current
@@ -379,7 +590,10 @@ export function useApiClient(
         source: "runtime",
         text: `Oturum durdurma hatası: ${msg}`,
       });
-      await refreshRuntime();
+      await Promise.all([
+        refreshRuntime({ preserveError: true }),
+        refreshExternalRuntimes(),
+      ]);
     } finally {
       if (isSessionCurrent(session)) {
         useIdeStore.getState().setRuntimeBusy(false);
@@ -389,6 +603,7 @@ export function useApiClient(
     captureSessionToken,
     handleUnauthorized,
     isSessionCurrent,
+    refreshExternalRuntimes,
     refreshModels,
     refreshRuntime,
   ]);
@@ -560,6 +775,8 @@ export function useApiClient(
     refreshModels,
     refreshRuntime,
     refreshRuntimeSpecs,
+    refreshSubscription,
+    refreshExternalRuntimes,
     handleStartRuntime,
     handleStopRuntime,
     handleHeartbeat,

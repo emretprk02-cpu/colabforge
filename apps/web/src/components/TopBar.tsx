@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { useIdeStore } from "@/store/ideStore";
 import { cn, formatCountdown } from "@/lib/utils";
-import type { RuntimeShape } from "@/types/agent";
+import type { RuntimeShape, RuntimeVariant } from "@/types/agent";
 
 interface TopBarProps {
   onStartRuntime: () => void;
@@ -35,9 +35,11 @@ export function TopBar({
   const runtime = useIdeStore((s) => s.runtime);
   const runtimeSpecs = useIdeStore((s) => s.runtimeSpecs);
   const runtimeSpecsLoading = useIdeStore((s) => s.runtimeSpecsLoading);
+  const selectedVariant = useIdeStore((s) => s.selectedVariant);
   const selectedAccelerator = useIdeStore((s) => s.selectedAccelerator);
   const selectedShape = useIdeStore((s) => s.selectedShape);
   const setSelectedGpuSpec = useIdeStore((s) => s.setSelectedGpuSpec);
+  const externalRuntimes = useIdeStore((s) => s.externalRuntimes);
   const runtimeBusy = useIdeStore((s) => s.runtimeBusy);
   const runtimeError = useIdeStore((s) => s.runtimeError);
   const setRuntimeError = useIdeStore((s) => s.setRuntimeError);
@@ -85,23 +87,32 @@ export function TopBar({
         ? "bg-amber-400"
         : "bg-emerald-400";
 
+  const selectableSpecs = runtimeSpecs.filter(
+    (spec) =>
+      spec.variant === "VARIANT_GPU" ||
+      (spec.variant === "VARIANT_CPU" && spec.eligible)
+  );
+
   const selectedSpecValue =
-    selectedAccelerator && selectedShape
-      ? `${selectedAccelerator}::${selectedShape}`
+    selectedVariant && selectedAccelerator && selectedShape
+      ? `${selectedVariant}::${selectedAccelerator}::${selectedShape}`
       : "";
 
   const isGpuSelectorLocked = isRunning || isStartingOrStopping;
 
   const handleSpecSelectChange = (rawValue: string) => {
     if (!rawValue) {
-      setSelectedGpuSpec(null, null);
+      setSelectedGpuSpec(null, null, null);
       return;
     }
-    const separatorIdx = rawValue.indexOf("::");
-    if (separatorIdx < 0) return;
-    const acc = rawValue.slice(0, separatorIdx);
-    const shp = rawValue.slice(separatorIdx + 2) as RuntimeShape;
-    setSelectedGpuSpec(acc, shp);
+    const parts = rawValue.split("::");
+    if (parts.length !== 3) return;
+    const [variant, acc, shp] = parts;
+    setSelectedGpuSpec(
+      variant as RuntimeVariant,
+      acc,
+      shp as RuntimeShape
+    );
   };
 
   return (
@@ -181,22 +192,30 @@ export function TopBar({
 
         {/* Center: Unified Live GPU + VRAM Bar + RAM + Watchdog 30:00 Countdown */}
         <div className="flex items-center gap-2.5 text-xs">
-          {/* GPU Chip */}
+          {/* GPU / CPU Hardware Chip */}
           <div className="flex items-center gap-1.5">
             <Cpu
               className={cn(
                 "h-3.5 w-3.5",
-                gpu ? "text-emerald-400" : "text-zinc-500"
+                gpu
+                  ? "text-emerald-400"
+                  : isRunning
+                    ? "text-sky-400"
+                    : "text-zinc-500"
               )}
             />
             <span className="font-medium text-zinc-200">
-              {gpu ? gpu.name : "GPU Bağlı Değil"}
+              {gpu ? gpu.name : isRunning ? "Colab CPU" : "GPU Bağlı Değil"}
             </span>
-            {gpu && (
+            {gpu ? (
               <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
                 {gpu.vram_tier.replace("_CLASS", "")}
               </span>
-            )}
+            ) : isRunning ? (
+              <span className="rounded border border-sky-500/30 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+                CPU
+              </span>
+            ) : null}
           </div>
 
           <span className="hidden h-3.5 w-px bg-white/10 sm:block" />
@@ -220,12 +239,12 @@ export function TopBar({
             </span>
           </div>
 
-          {gpu && systemRamTotalGb !== null && (
+          {systemRamTotalGb !== null && (
             <>
-              <span className="hidden h-3.5 w-px bg-white/10 xl:block" />
+              <span className="hidden h-3.5 w-px bg-white/10 md:block" />
               <div
                 title={`Gerçek ölçülen sistem RAM (/proc/meminfo): ${systemRamTotalGb.toFixed(2)} GB`}
-                className="hidden items-center gap-1.5 truncate font-mono text-[11px] text-zinc-300 xl:flex"
+                className="hidden items-center gap-1.5 truncate font-mono text-[11px] text-zinc-300 md:flex"
               >
                 <span className="text-zinc-500">RAM</span>
                 <span className="tabular-nums text-zinc-200">
@@ -277,32 +296,32 @@ export function TopBar({
             className="relative flex items-center"
           >
             <select
-              aria-label="Colab GPU ve High-RAM Seçici"
+              aria-label="Colab GPU, CPU ve High-RAM Seçici"
               value={selectedSpecValue}
               onChange={(e) => handleSpecSelectChange(e.target.value)}
-              disabled={isGpuSelectorLocked || runtimeSpecs.length === 0}
+              disabled={isGpuSelectorLocked || selectableSpecs.length === 0}
               className={cn(
                 "h-8 max-w-[310px] truncate rounded-md border border-white/10 bg-white/[0.04] px-2.5 text-xs font-medium text-zinc-200 transition focus:border-white/25 focus:outline-none",
-                isGpuSelectorLocked || runtimeSpecs.length === 0
+                isGpuSelectorLocked || selectableSpecs.length === 0
                   ? "cursor-not-allowed opacity-60"
                   : "cursor-pointer hover:border-white/20"
               )}
             >
-              {runtimeSpecs.length === 0 ? (
+              {selectableSpecs.length === 0 ? (
                 <option value="">
                   {runtimeSpecsLoading
-                    ? "GPU seçenekleri yükleniyor..."
-                    : "GPU Profili Bekleniyor"}
+                    ? "Donanım seçenekleri yükleniyor..."
+                    : "Donanım Profili Bekleniyor"}
                 </option>
               ) : (
                 <>
                   {!selectedSpecValue && (
                     <option value="" disabled className="bg-[#11151c] text-zinc-400">
-                      Uygun GPU bulunamadı
+                      Uygun donanım bulunamadı
                     </option>
                   )}
-                  {runtimeSpecs.map((spec) => {
-                    const optionVal = `${spec.accelerator}::${spec.shape}`;
+                  {selectableSpecs.map((spec) => {
+                    const optionVal = `${spec.variant}::${spec.accelerator}::${spec.shape}`;
                     return (
                       <option
                         key={optionVal}
@@ -346,6 +365,30 @@ export function TopBar({
           )}
         </div>
       </div>
+
+      {/* External Active Colab Runtime Warning Banner */}
+      {externalRuntimes.length > 0 && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/15 px-4 py-1.5 text-xs text-amber-100"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span>
+              Başka bir tarayıcıda veya harici oturumda{" "}
+              <strong className="font-semibold text-amber-200">
+                {externalRuntimes.length} açık Colab çalışma zamanı
+              </strong>{" "}
+              algılandı ({externalRuntimes.map((rt) => rt.label).join(", ")}).
+              Buradan yeni bir oturum başlatırsanız mevcut harici oturum{" "}
+              <code className="rounded bg-amber-950/60 px-1 py-0.5 font-mono text-[11px] text-amber-200">
+                delete_runtime
+              </code>{" "}
+              ile kapatılacaktır.
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* 25-Minute Idle Warning Notification Banner */}
       {showWarningBanner && (

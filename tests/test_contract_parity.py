@@ -16,7 +16,10 @@ from app.schemas import (
     CellExecutionStartEvent,
     ClientHeartbeatEvent,
     ClientWsMessage,
+    ColabSubscriptionResponse,
     CompatibleModelsResponse,
+    ExternalRuntimeInfo,
+    ExternalRuntimesResponse,
     GpuInfo,
     HeartbeatRequest,
     HeartbeatResponse,
@@ -45,6 +48,7 @@ from app.schemas import (
     RuntimeStopResponse,
     ServerWsMessage,
     StorageTarget,
+    SubscriptionTier,
     ThinkingChunkEvent,
     ThinkingEndEvent,
     ThinkingStartEvent,
@@ -162,7 +166,10 @@ ALL_PYDANTIC_MODELS: list[type[BaseModel]] = [
     NotebookListResponse,
     NotebookCell,
     NotebookContentResponse,
-    # Runtime (10 models — incl. GPU & High-RAM selector specs)
+    # Runtime (13 models — incl. GPU & High-RAM selector specs, subscription & external runtimes)
+    ColabSubscriptionResponse,
+    ExternalRuntimeInfo,
+    ExternalRuntimesResponse,
     GpuInfo,
     RuntimeSpecOption,
     RuntimeSpecsResponse,
@@ -207,7 +214,7 @@ def test_every_pydantic_model_matches_typescript_interface_1_to_1() -> None:
     ts_aliases = _parse_ts_type_aliases(ts_src)
 
     py_model_names = {cls.__name__ for cls in ALL_PYDANTIC_MODELS}
-    assert len(py_model_names) == 36
+    assert len(py_model_names) == 39
     assert set(ts_interfaces.keys()) == py_model_names, (
         f"Interface set mismatch!\n"
         f"Only in Python: {py_model_names - set(ts_interfaces.keys())}\n"
@@ -258,6 +265,7 @@ def test_literal_unions_and_ws_discriminated_unions_match_1_to_1() -> None:
     assert _extract_ts_union_members(ts_aliases["VramTier"]) == set(get_args(VramTier))
     assert _extract_ts_union_members(ts_aliases["RuntimeVariant"]) == set(get_args(RuntimeVariant))
     assert _extract_ts_union_members(ts_aliases["RuntimeShape"]) == set(get_args(RuntimeShape))
+    assert _extract_ts_union_members(ts_aliases["SubscriptionTier"]) == set(get_args(SubscriptionTier))
     assert _extract_ts_union_members(ts_aliases["AutonomyMode"]) == set(get_args(AutonomyMode))
     assert _extract_ts_union_members(ts_aliases["RiskLevel"]) == set(get_args(RiskLevel))
     assert _extract_ts_union_members(ts_aliases["StorageTarget"]) == set(get_args(StorageTarget))
@@ -305,6 +313,8 @@ def test_frontend_api_routes_match_fastapi_registered_endpoints() -> None:
         ("/drive/notebooks", "GET"),
         ("/drive/notebooks/{file_id}", "GET"),
         ("/runtime/specs", "GET"),
+        ("/runtime/subscription", "GET"),
+        ("/runtime/external", "GET"),
         ("/runtime/start", "POST"),
         ("/runtime/stop", "POST"),
         ("/runtime/status", "GET"),
@@ -313,7 +323,7 @@ def test_frontend_api_routes_match_fastapi_registered_endpoints() -> None:
         ("/models/compatible", "GET"),
         ("/models/deploy", "POST"),
     }
-    assert len(expected_rest_contract) == 15
+    assert len(expected_rest_contract) == 17
 
     for path, method in expected_rest_contract:
         assert path in http_routes, f"Missing FastAPI REST route: {path}"
@@ -334,6 +344,8 @@ def test_frontend_api_routes_match_fastapi_registered_endpoints() -> None:
         "/auth/logout",
         "/drive/notebooks",
         "/runtime/specs",
+        "/runtime/subscription",
+        "/runtime/external",
         "/runtime/start",
         "/runtime/stop",
         "/runtime/status",

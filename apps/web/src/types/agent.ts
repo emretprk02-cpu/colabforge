@@ -98,6 +98,29 @@ export type RuntimeShape =
   | "SHAPE_HIGHMEM"
   | "SHAPE_UNSPECIFIED";
 
+export type SubscriptionTier = "FREE" | "PRO" | "PRO_PLUS" | "UNKNOWN";
+
+export interface ColabSubscriptionResponse {
+  tier: SubscriptionTier;
+  label: string;
+  raw_tier: string | null;
+  paid_compute_units_balance: number | null;
+}
+
+export interface ExternalRuntimeInfo {
+  name: string;
+  variant: RuntimeVariant;
+  accelerator: string;
+  shape: RuntimeShape;
+  label: string;
+  managed_by_app: boolean;
+}
+
+export interface ExternalRuntimesResponse {
+  runtimes: ExternalRuntimeInfo[];
+  external_count: number;
+}
+
 export interface GpuInfo {
   name: string;
   vram_total_mb: number;
@@ -129,6 +152,8 @@ export interface RuntimeStartRequest {
   runtime_endpoint?: string | null;
   accelerator?: string | null;
   shape?: RuntimeShape | null;
+  variant?: RuntimeVariant | null;
+  terminate_external_runtimes?: boolean;
 }
 
 export interface RuntimeStatusResponse {
@@ -391,6 +416,8 @@ export const API_ROUTES = {
   DRIVE_NOTEBOOK_CONTENT: (fileId: string) =>
     `/drive/notebooks/${encodeURIComponent(fileId)}`,
   RUNTIME_SPECS: "/runtime/specs",
+  RUNTIME_SUBSCRIPTION: "/runtime/subscription",
+  RUNTIME_EXTERNAL: "/runtime/external",
   RUNTIME_START: "/runtime/start",
   RUNTIME_STOP: "/runtime/stop",
   RUNTIME_STATUS: "/runtime/status",

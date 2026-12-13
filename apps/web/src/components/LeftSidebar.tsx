@@ -56,6 +56,7 @@ export function LeftSidebar({
   onLogout,
 }: LeftSidebarProps) {
   const user = useIdeStore((s) => s.user);
+  const subscription = useIdeStore((s) => s.subscription);
   const notebooks = useIdeStore((s) => s.notebooks);
   const notebooksLoading = useIdeStore((s) => s.notebooksLoading);
   const notebooksError = useIdeStore((s) => s.notebooksError);
@@ -90,6 +91,32 @@ export function LeftSidebar({
 
   const isRuntimeRunning =
     runtime?.state === "running" || runtime?.state === "warning_25m";
+
+  const subscriptionTier = subscription?.tier ?? "UNKNOWN";
+  const subscriptionLabel =
+    subscriptionTier === "PRO_PLUS"
+      ? "Pro+"
+      : subscriptionTier === "PRO"
+        ? "Pro"
+        : subscriptionTier === "FREE"
+          ? "Free"
+          : subscription?.label || "Bilinmiyor";
+
+  const subscriptionBadgeClass =
+    subscriptionTier === "PRO_PLUS"
+      ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+      : subscriptionTier === "PRO"
+        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+        : subscriptionTier === "FREE"
+          ? "border-sky-500/35 bg-sky-500/15 text-sky-300"
+          : "border-[#27272a] bg-white/[0.04] text-zinc-400";
+
+  const subscriptionTooltip =
+    subscriptionTier === "UNKNOWN" || !subscription
+      ? "Colab planı belirlenemedi"
+      : subscription.paid_compute_units_balance !== null
+        ? `Colab Planı: ${subscriptionLabel} · Kalan Compute Units: ${subscription.paid_compute_units_balance.toFixed(1)}`
+        : `Colab Planı: ${subscriptionLabel}`;
 
   const filteredNotebooks = useMemo(() => {
     const q = notebookQuery.trim().toLowerCase();
@@ -132,9 +159,20 @@ export function LeftSidebar({
               </div>
             )}
             <div className="min-w-0">
-              <p className="truncate text-xs font-semibold text-zinc-100">
-                {user?.name ?? "Google Kullanıcısı"}
-              </p>
+              <div className="flex items-center gap-1.5">
+                <p className="truncate text-xs font-semibold text-zinc-100">
+                  {user?.name ?? "Google Kullanıcısı"}
+                </p>
+                <span
+                  title={subscriptionTooltip}
+                  className={cn(
+                    "shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none",
+                    subscriptionBadgeClass
+                  )}
+                >
+                  {subscriptionLabel}
+                </span>
+              </div>
               <p className="truncate text-[11px] text-zinc-400">
                 {user?.email ?? ""}
               </p>

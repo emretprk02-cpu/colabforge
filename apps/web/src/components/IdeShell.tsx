@@ -6,6 +6,7 @@ import { TopBar } from "@/components/TopBar";
 import { LeftSidebar } from "@/components/LeftSidebar";
 import { CenterWorkspace } from "@/components/CenterWorkspace";
 import { RightAgentPanel } from "@/components/RightAgentPanel";
+import { ExternalRuntimeConfirmDialog } from "@/components/ExternalRuntimeConfirmDialog";
 import { useAgentSocket } from "@/hooks/useAgentSocket";
 import { useApiClient } from "@/hooks/useApiClient";
 import { useIdeStore } from "@/store/ideStore";
@@ -13,6 +14,11 @@ import { useIdeStore } from "@/store/ideStore";
 export function IdeShell() {
   const user = useIdeStore((s) => s.user);
   const autoClosedNotice = useIdeStore((s) => s.autoClosedNotice);
+  const pendingExternalRuntimes = useIdeStore((s) => s.pendingExternalRuntimes);
+  const setPendingExternalRuntimes = useIdeStore(
+    (s) => s.setPendingExternalRuntimes
+  );
+  const runtimeBusy = useIdeStore((s) => s.runtimeBusy);
   const { sendPrompt, sendApprovalResponse, sendWsHeartbeat, reconnect } =
     useAgentSocket(user !== null);
 
@@ -22,6 +28,8 @@ export function IdeShell() {
     refreshModels,
     refreshRuntime,
     refreshRuntimeSpecs,
+    refreshSubscription,
+    refreshExternalRuntimes,
     handleStartRuntime,
     handleStopRuntime,
     handleHeartbeat,
@@ -39,6 +47,8 @@ export function IdeShell() {
         refreshRuntime(),
         refreshRuntimeSpecs(),
         refreshNotebooks(),
+        refreshSubscription(),
+        refreshExternalRuntimes(),
       ]);
       if (!active) return;
       await refreshModels(status?.gpu?.vram_total_gb);
@@ -50,10 +60,12 @@ export function IdeShell() {
       active = false;
     };
   }, [
+    refreshExternalRuntimes,
     refreshModels,
     refreshNotebooks,
     refreshRuntime,
     refreshRuntimeSpecs,
+    refreshSubscription,
     user,
   ]);
 
@@ -77,14 +89,14 @@ export function IdeShell() {
     };
   }, []);
 
-  // Periodic runtime status reconciliation every 30s
+  // Periodic runtime status & external runtimes reconciliation every 30s
   useEffect(() => {
     if (!user) return;
     const poller = setInterval(() => {
-      void refreshRuntime();
+      void Promise.all([refreshRuntime(), refreshExternalRuntimes()]);
     }, 30000);
     return () => clearInterval(poller);
-  }, [refreshRuntime, user]);
+  }, [refreshExternalRuntimes, refreshRuntime, user]);
 
   // Immediately re-lock GPU-gated models when 30m watchdog auto-closes runtime
   useEffect(() => {
@@ -156,7 +168,12 @@ export function IdeShell() {
         onStartRuntime={() => void handleStartRuntime()}
         onStopRuntime={() => void handleStopRuntime()}
         onRefreshRuntime={() =>
-          void Promise.all([refreshRuntime(), refreshRuntimeSpecs()])
+          void Promise.all([
+            refreshRuntime(),
+            refreshRuntimeSpecs(),
+            refreshSubscription(),
+            refreshExternalRuntimes(),
+          ])
         }
         onExtendTime={() => void handleHeartbeat("extend_button")}
         onReconnectWs={reconnect}
@@ -199,6 +216,13 @@ export function IdeShell() {
           </Panel>
         </PanelGroup>
       </div>
+
+      <ExternalRuntimeConfirmDialog
+        runtimes={pendingExternalRuntimes}
+        busy={runtimeBusy}
+        onCancel={() => setPendingExternalRuntimes(null)}
+        onConfirm={() => void handleStartRuntime(true)}
+      />
     </div>
   );
 }
